@@ -34,7 +34,34 @@ firewall() {
     fi
 }
 
+# Put the resolvers that answer first. Docker copies the host's list, which may start with a dead one (a Pi-hole that
+# is down, say); glibc moves on after a timeout, but QEMU's user-mode NAT forwards the VM's DNS to the first one only.
+order_resolvers() {
+    python3 - <<'PY' || true
+import random, socket, struct
+lines = open("/etc/resolv.conf").read().splitlines()
+ns = [l.split()[1] for l in lines if l.startswith("nameserver") and len(l.split()) > 1]
+
+def answers(ip):
+    q = struct.pack(">HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 0) + b"\x00" + struct.pack(">HH", 2, 1)
+    try:
+        s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        s.sendto(q, (ip, 53))
+        return len(s.recv(512)) >= 12
+    except OSError:
+        return False
+
+good = [n for n in ns if answers(n)]
+if good and good != ns[:len(good)]:
+    rest = [l for l in lines if not l.startswith("nameserver")]
+    order = good + [n for n in ns if n not in good]
+    open("/etc/resolv.conf", "w").write("\n".join([f"nameserver {n}" for n in order] + rest) + "\n")
+PY
+}
+
 if [ "$(id -u)" = 0 ]; then
+    order_resolvers
     if [ "${FHVM_LAN:-0}" != 1 ]; then
         firewall
     fi

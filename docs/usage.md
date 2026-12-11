@@ -96,6 +96,17 @@ A unique prefix of a run ID is enough.
 `send` and `stop` leave a request file in the run directory (`turns/<n>/request`, `stop.request`), which the run's
 own main process picks up. See [architecture.md](architecture.md) for why it isn't done with `docker exec`.
 
+### Remote hosts
+
+Every command takes `--host HOST` (or `FHVM_HOST=HOST` in the environment) to run the sandbox on another Linux
+machine over SSH. Commands that take a run ID go to the run's host by themselves.
+
+| Command | What |
+|---|---|
+| `fhvm pull ID [--force]` | Copy `/out` and the `--rw` folders back from the host. `--force` also while the turn is running, and overwrites `--rw` folders that changed here. |
+
+See [platforms.md](platforms.md#remote-hosts) for what moves where.
+
 ### Cleaning up
 
 `fhvm rm ID` deletes one finished run directory. `fhvm rm --finished` deletes all of them. Running VMs are
@@ -158,7 +169,9 @@ fhvm run --ro ~/proj --out ~/review "In /work/proj, make the failing tests pass.
 
 | Variable | Where | Meaning |
 |---|---|---|
-| `FHVM_BACKEND` | host | `kvm`, `container` or `auto` (default). |
+| `FHVM_BACKEND` | host | `kvm`, `container` or `auto` (default). Passed on to a remote host. |
+| `FHVM_HOST` | client | Run on this host over SSH, like `--host`. `local` or empty: here. |
+| `FHVM_SSH` | client | The ssh client for remote hosts, default `ssh`. On WSL, `/mnt/c/Windows/System32/OpenSSH/ssh.exe` uses Windows' ssh config and keys. |
 | `FHVM_HOME` | host | State directory, default `~/.fhvm`. |
 | `FREEHAND_HOME` | host | Where to read the default provider and saved keys, default `~/.freehand`. |
 | `FHVM_WIN_HOME` | host | An extra path that `--ro`/`--rw` must refuse (e.g. a non-standard Windows profile). |
@@ -177,3 +190,5 @@ fhvm run --ro ~/proj --out ~/review "In /work/proj, make the failing tests pass.
 | `no-result` status | Freehand was killed before it printed its result (timeout or stop). The partial text is in `summary.md`. |
 | Paths with backslashes not found | Call through `wsl.exe --exec` (see above). |
 | Build fails | `~/.fhvm/images/build/serial.log` (cloud-init output). Rerun `fhvm build`. |
+| Build or run hangs on `Temporary failure resolving` | The VM's DNS goes to the first resolver in the container's `/etc/resolv.conf`, which Docker copies from the host. `entry.sh` moves resolvers that answer to the front; if none answers, fix the host's DNS (`resolvectl status`) or Docker's (`"dns"` in `/etc/docker/daemon.json`). |
+| Remote: `NOT copied back` | A `--rw` folder changed here during the run. The message says where the agent's version is; `fhvm pull ID --force` takes it. |

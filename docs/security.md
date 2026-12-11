@@ -86,6 +86,18 @@ Docker-published port on the host after an attempted flush, and `--lan` opens it
 - The guest's SSH host keys are the same in every clone, and fhvm skips host key checking. The connection is
   container-local (127.0.0.1:2222 inside the container's namespace), so nothing else can sit in the middle.
 
+## Remote hosts
+
+With `--host`, the sandbox boundary is the same, only on another machine. Two things change:
+
+- Copies of the shared folders, including read-only ones, sit in `~/.fhvm/stage/<id>` on the host until
+  `fhvm rm <id>`. Anyone with access to that account on the host can read them.
+- The API key goes to the host for the run: piped over SSH into a mode-600 file, which fhvm on the host reads and
+  deletes before the sandbox starts. Treat the host as able to see the key, like the sandbox itself.
+
+The egress firewall blocks private and LAN addresses as seen from the host, so the sandbox cannot reach this
+machine either.
+
 ## Hardening ideas, not implemented
 
 - An allowlist egress proxy, so the VM reaches only the model API and package mirrors.

@@ -21,6 +21,10 @@ fhvm run --ro ~/code/payments --out ~/reviews/payments \
 | macOS (Apple Silicon or Intel) | `container` | A fresh container inside Docker Desktop's (or OrbStack's or Colima's) Linux VM | Not tested on a Mac yet |
 | Linux without KVM (or arm64) | `container` | A fresh container. It shares the host kernel, which is weaker than a VM. | Tested on WSL2 with `FHVM_BACKEND=container` |
 
+The sandbox can also run on another Linux machine: `--host HOST` (or `FHVM_HOST`) sends the run there over SSH,
+copies the shared folders over and copies `/out` and read-write folders back. See
+[Remote hosts](docs/platforms.md#remote-hosts).
+
 The backend is picked automatically. `FHVM_BACKEND=kvm|container` forces one. Both behave the same: the same
 commands, read-only and read-write shares, `/out`, an egress firewall that blocks private and LAN addresses, kept
 sessions with follow-ups, and the same result format.

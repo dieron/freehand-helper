@@ -18,7 +18,7 @@ message already gave every item. Show the plan in a few lines and wait for an ex
 - where `/out` lands (`--out`);
 - the model, effort and `--timeout` (the timeout is the only cost guard);
 - `--lan` if you want it (off by default);
-- which sandbox it will be (`fhvm doctor` shows the backend: a VM per task, or a container);
+- which sandbox it will be (`fhvm doctor` shows the backend: a VM per task, or a container), and on which host;
 - the task text you will send to Freehand, or a summary of it if it is long.
 
 Checking on a run the user started (`wait`, `logs`, `result`, `list`, `status`) needs no confirmation. Follow-ups
@@ -87,6 +87,14 @@ Windows paths (`C:\...`, `C:/...`) are accepted for `--ro`, `--rw`, `--out` and 
 link it: `ln -s "$PWD/fhvm" ~/.local/bin/fhvm`). Docker must be running: Docker Desktop, OrbStack or Colima on
 macOS, Docker Engine on Linux. On macOS, folders you share or use as `--out` must be inside Docker's shared paths
 (by default `/Users`, `/Volumes`, `/private`, `/tmp`).
+
+**On another machine:** if the user wants the sandbox on a remote Linux box (or `FHVM_HOST` is set), add
+`--host HOST` (an ssh alias usable from where fhvm runs; on Windows that is WSL, or Windows' own aliases with
+`FHVM_SSH=/mnt/c/Windows/System32/OpenSSH/ssh.exe`, which you can set inside the `bash -lc` string). fhvm copies the shared folders
+there and copies `/out` and `--rw` folders back when the turn ends. Commands on that run ID go to its host by
+themselves. Mention the host in the confirmation, since copies of the shared folders and the API key go to it. If a
+`--rw` folder changed locally during the run, fhvm does not overwrite it: tell the user, and use
+`FHVM pull <id> --force` only if they say so.
 
 Below, `FHVM` stands for the whole command prefix for the current platform. Progress and results go to stdout.
 
