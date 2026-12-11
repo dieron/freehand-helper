@@ -125,7 +125,7 @@ A unique prefix of a run ID is enough.
 
 | Command | What |
 |---|---|
-| `fhvm send ID [--model M] [--effort E] TASK` | Next message in the same Freehand session (`freehand -c`). Accepts `-t FILE`, `-d` and `-q` like `run`. |
+| `fhvm send ID [--model M] [--effort E] [--new] TASK` | Next message in the same Freehand session (`freehand -c`). With `--new`, a fresh session in the same sandbox instead: no earlier conversation, no boot, but the disk, `/out` and the shares carry over. Accepts `-t FILE`, `-d` and `-q` like `run`. |
 | `fhvm shell ID [COMMAND...]` | A shell as `agent` inside: SSH into the VM, or a shell in the container with the same restricted capabilities as the agent. Without a terminal, a command is required. |
 | `fhvm stop ID` | End it: the VM powers off, or the container exits. The disk overlay (VM) is deleted. |
 

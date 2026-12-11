@@ -36,7 +36,8 @@ you would not let an unsupervised agent do on the real machine:
 - **Clean-room checks:** does the README's setup work on a fresh Ubuntu? Reproduce a CI failure without polluting
   the machine. Every run starts from the same clean image.
 - **Experiments:** the same task in identical clean sandboxes, to compare harnesses or models. Each run keeps its
-  cost, tokens and full transcript.
+  cost, tokens and full transcript. For short tasks, one kept sandbox with a fresh session per model saves the boot
+  each time (see [Several tasks in one sandbox](#several-tasks-in-one-sandbox)).
 - **Delegation:** self-contained subtasks in parallel (one sandbox each), or an independent second-opinion review
   (read-only share, report in `/out`) from an agent that has not seen this conversation.
 
@@ -47,7 +48,7 @@ you would not let an unsupervised agent do on the real machine:
 - Windows- or macOS-specific work: the sandbox is Ubuntu Linux.
 - Interactive or GUI work: it runs headless.
 - Tiny edits: startup takes a few seconds (container) to about 20 s (VM), plus Freehand's own context; doing it
-  directly is quicker.
+  directly is quicker. A kept sandbox (`send --new`) removes the boot but not the rest.
 - Weaker models: Freehand's advantage depends on a frontier model; with smaller ones a conventional harness does
   better.
 - Confidential data the user would not want to leave the machine: the sandbox has internet access, and anything in
@@ -130,6 +131,46 @@ Below, `FHVM` stands for the whole command prefix for the current platform. Prog
    what Freehand produced, where it is, and what it cost. Do not pass on its claims unchecked: verify the key ones
    (run the tests, open the files).
 
+## Several tasks in one sandbox
+
+Without `--keep`, every `run` boots a new sandbox: about 15 s of VM boot plus a few seconds of setup and copying
+back, which is more than half the time of a short task. With `--keep` the sandbox stays up, and `send` gives it
+the next task in one of two ways:
+
+| Command | Freehand sees | Use it for |
+|---|---|---|
+| `FHVM send <id> "..."` | The whole earlier conversation (`freehand -c`). | Follow-ups: "now also fix the tests", "explain line 40". |
+| `FHVM send <id> --new "..."` | Only fhvm's header and this task, as in a fresh `run`. | Independent tasks: the same task with another model, a batch of small unrelated jobs. |
+
+```
+FHVM run --keep --model claude-sonnet-5.5 --ro /path/to/in --out /path/to/results "task, write /out/results-sonnet.txt"
+FHVM send <id> --new --model grok-4.7 "task, write /out/results-grok.txt"
+FHVM send <id> --new --model kimi-k3  "task, write /out/results-kimi.txt"
+FHVM stop <id>
+```
+
+What carries over, and what to do about it:
+
+- **The sandbox's disk, `/out` and the shares stay the same.** A later session can see the files earlier ones wrote
+  to `/out` or anywhere else, and whatever they installed. Give each task its own output file names, and do not
+  use `--new` where the tasks must not see each other's work or where a clean machine matters (clean-room checks,
+  untrusted code, a strict comparison): use separate `run`s for those and say why.
+- **The provider is fixed** for the life of the sandbox. `--model` and `--effort` can change on every `send`; a
+  different provider needs a new `run`.
+- **Shares and `--out` are fixed** at `run` time. A task that needs another folder needs a new `run`.
+- **A plain `send` after `send --new` continues the newest session**, not the first one.
+- **`--timeout` applies to each turn** separately, so it no longer bounds the total. Keep the number of turns in
+  the plan the user approves.
+- **Sandboxes kept with an older fhvm ignore `--new`** and continue the old session without an error. If the
+  sandbox was started before the user updated freehand-helper, start a new one. You can tell from
+  `FHVM result <id> --turn N --json`: a fresh session's input tokens are close to a first turn's, not the sum of
+  all earlier turns.
+- **A kept sandbox holds its CPUs and memory** until `FHVM stop <id>`. Always stop it when the batch is done, and
+  do not leave one running at the end of your turn unless the user wants more follow-ups.
+
+Each turn has its own `result`, tokens and cost: `FHVM result <id> --turn N`. Report them per turn. Every `send`,
+with or without `--new`, still needs the user's yes, unless the plan they approved listed those turns.
+
 ## Options worth knowing
 
 | Option | Meaning |
@@ -137,7 +178,7 @@ Below, `FHVM` stands for the whole command prefix for the current platform. Prog
 | `--model claude-opus-5-5`, `--effort high`, `--provider anthropic` | Model settings. The provider defaults to `~/.freehand/config.json` on the machine fhvm runs on, else anthropic. |
 | `--timeout 3600` | Wall-clock limit for the agent in seconds. Freehand has no hard cost cap in headless mode, so keep this sensible. |
 | `--cpus 4 --mem 6144` | Sandbox size. |
-| `--keep` | Keep the sandbox after the task. Then use `FHVM send <id> "follow-up"` (continues the same Freehand session), `FHVM shell <id> [cmd]`, and finally `FHVM stop <id>`. |
+| `--keep` | Keep the sandbox after the task. Then use `FHVM send <id> "follow-up"` (continues the same Freehand session), `FHVM send <id> --new "task"` (a fresh session in the same sandbox, see below), `FHVM shell <id> [cmd]`, and finally `FHVM stop <id>`. |
 | `--lan` | Allow private/LAN addresses. By default the sandbox reaches only the public internet: not the host's services, the LAN or metadata IPs. |
 | `--in-share` | Start in the first `--rw` folder instead of `/work`. |
 | `FHVM_BACKEND=kvm\|container` | Environment variable to force a backend instead of the automatic choice. |

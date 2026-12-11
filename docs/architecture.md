@@ -124,8 +124,10 @@ On macOS this container runs inside Docker Desktop's Linux VM. On Linux it share
 
 With `--keep`, the main vmctl process stays up after turn 1 and watches the run directory:
 
-- `fhvm send` writes `turns/N/task.md` and `opts.json` (per-turn `--model`/`--effort`), then an empty
-  `turns/N/request`. vmctl runs turn N with `freehand -c` (the most recent session in the working directory).
+- `fhvm send` writes `turns/N/task.md` and `opts.json` (per-turn `--model`/`--effort`, and `new` for `--new`),
+  then an empty `turns/N/request`. vmctl runs turn N with `freehand -c` (the most recent session in the working
+  directory). With `new` it runs plain `freehand` with the run's provider and fhvm's header again, which starts a
+  fresh session; later turns without `--new` continue that one.
 - `fhvm stop` writes `stop.request`. vmctl powers the VM off (or just exits), deletes the disk overlay, records
   `stopped`, and the container ends. If that takes over 90 s, `docker rm -f` follows.
 
