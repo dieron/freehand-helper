@@ -32,6 +32,7 @@ sessions with follow-ups, and the same result format.
 - Python 3.9+ on the machine that runs `fhvm`. It uses only the standard library.
 - An API key for the model provider: `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment, or saved with
   `freehand login anthropic` / `freehand login openai` on that machine.
+  Or a GitHub Copilot personal plan: see [Using a GitHub Copilot subscription](docs/usage.md#using-a-github-copilot-subscription).
 - For the `kvm` backend: `/dev/kvm`. On WSL2, nested virtualization must be on (it is by default on Windows 11).
 
 ## Quick start

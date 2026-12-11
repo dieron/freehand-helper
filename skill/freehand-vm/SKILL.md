@@ -135,7 +135,8 @@ Below, `FHVM` stands for the whole command prefix for the current platform. Prog
 | `FHVM_BACKEND=kvm\|container` | Environment variable to force a backend instead of the automatic choice. |
 
 The API key comes from the environment (e.g. `ANTHROPIC_API_KEY`) or from the keys `freehand login` saved on the
-machine fhvm runs on.
+machine fhvm runs on. With `--provider copilot` it is the user's GitHub token in `COPILOT_GITHUB_TOKEN`, and usage
+comes out of their Copilot plan: `result` then reports tokens instead of a cost, and you report those.
 
 Other commands: `FHVM list`, `FHVM status <id>`, `FHVM stop <id>`, `FHVM rm <id>` / `FHVM rm --finished`.
 

@@ -43,7 +43,11 @@ FREEHAND_HOME = Path(os.environ.get("FREEHAND_HOME", Path.home() / ".freehand"))
 TERMINAL = {"done", "failed", "timeout", "stopped", "lost"}
 PASSTHROUGH_ENV = ("FHVM_KEEP_DISK", "FHVM_CLOUD_URL", "FHVM_BUILD_TIMEOUT")
 KEY_FOR_PROVIDER = {"anthropic": "ANTHROPIC_API_KEY", "openai-responses": "OPENAI_API_KEY",
-                    "openai": "OPENAI_API_KEY", "openai-chat": None}
+                    "openai": "OPENAI_API_KEY", "openai-chat": None, "copilot": "COPILOT_GITHUB_TOKEN"}
+# The browser sign-in of `freehand login copilot` stays on this machine, so the sandbox needs a token instead.
+COPILOT_HINT = ("a fine-grained GitHub token with only the 'Copilot Requests' permission (classic ghp_ tokens do not "
+                "work); the sign-in of `freehand login copilot` does not reach the sandbox")
+DEFAULT_SPEC = "git+https://github.com/microsoft/FreeHand"
 
 
 def die(msg, code=2):
@@ -94,8 +98,10 @@ def kvm_gid():
             "enable KVM, or use FHVM_BACKEND=container")
 
 
-def image_tag(kind=None):
-    """Tag of the container image: fhvm-hv (QEMU host, kvm backend) or fhvm-agent (container backend)."""
+def image_tag(kind=None, spec=DEFAULT_SPEC, packages=""):
+    """Tag of the container image: fhvm-hv (QEMU host, kvm backend) or fhvm-agent (container backend).
+    The agent image's tag also covers the Freehand spec and extra packages, so builds with different ones (for
+    example under another FHVM_HOME) get their own image instead of replacing each other's."""
     kind = kind or backend()
     if kind == "kvm":
         h = hashlib.sha256((HV_DIR / "Dockerfile").read_bytes())
@@ -103,6 +109,8 @@ def image_tag(kind=None):
         return f"fhvm-hv:{h.hexdigest()[:10]}"
     h = hashlib.sha256((HV_DIR / "Dockerfile.agent").read_bytes())
     h.update(f"{os.getuid()}:{os.getgid()}".encode())
+    if (spec or DEFAULT_SPEC) != DEFAULT_SPEC or packages:     # the default build keeps its earlier tag
+        h.update(f"\0{spec}\0{packages}".encode())
     return f"fhvm-agent:{h.hexdigest()[:10]}"
 
 
@@ -136,7 +144,9 @@ def base_info():
     if backend() == "kvm":
         return read_json(IMAGES / "base.json") if (IMAGES / "base.qcow2").exists() else None
     meta = read_json(IMAGES / "agent.json")
-    return meta if meta and meta.get("tag") == image_tag("container") and image_exists(meta["tag"]) else None
+    if not meta or meta.get("tag") != image_tag("container", meta.get("spec"), meta.get("extra_packages") or ""):
+        return None
+    return meta if image_exists(meta["tag"]) else None
 
 
 def container_args(tag, *, name=None, detach=False, lan=False, mounts=(), env=(), cpus=None, mem_mb=None):
@@ -188,6 +198,8 @@ def provider_key(provider, extra_names):
     out = {}
     for n in names:
         v = os.environ.get(n) or saved.get(n)
+        if not v and n == KEY_FOR_PROVIDER["copilot"]:
+            die(f"no {n}: export {COPILOT_HINT}")
         if not v:
             die(f"no {n}: export it, or save it with `freehand login` on this machine")
         out[n] = v
@@ -226,8 +238,14 @@ def cmd_doctor(a):
     prov = default_provider()
     name = KEY_FOR_PROVIDER.get(prov)
     saved = (read_json(FREEHAND_HOME / "auth.json", {}) or {}).get("api_keys") or {}
-    row(f"API key for provider {prov}", bool(name and (os.environ.get(name) or saved.get(name))),
-        f"{name} from {'environment' if os.environ.get(name or '') else 'freehand auth.json'}" if name else "")
+    have = bool(name and (os.environ.get(name) or saved.get(name)))
+    if have:
+        detail = f"{name} from {'environment' if os.environ.get(name) else 'freehand auth.json'}"
+    elif prov == "copilot":
+        detail = f"export {name}: {COPILOT_HINT}"
+    else:
+        detail = name or ""
+    row(f"API key for provider {prov}", have, detail)
     runs = [r for r in list_runs() if r["phase"] not in TERMINAL]
     print(f"  active runs: {len(runs)}")
     return 0 if ok else 1
@@ -259,8 +277,8 @@ def cmd_build(a):
 
 def build_agent_image(a):
     """Container backend: the sandbox image itself (Ubuntu 24.04, build tools, uv, Freehand), like the VM base."""
-    tag = image_tag("container")
-    spec = a.freehand_spec or "git+https://github.com/microsoft/FreeHand"
+    spec = a.freehand_spec or DEFAULT_SPEC
+    tag = image_tag("container", spec, a.packages or "")
     info(f"building the agent container image {tag} (Ubuntu 24.04, build tools, uv, Freehand) ...")
     t0 = time.time()
     cmd = ["build", "-t", tag, "-f", str(HV_DIR / "Dockerfile.agent"), "--build-arg", f"UID={os.getuid()}",
@@ -531,10 +549,18 @@ def result_data(d, turn=None):
     tinfo = read_json(td / "turn.json", {}) or {}
     res = read_json(td / "result.json", {}) or {}
     summary = (td / "summary.md").read_text(errors="replace").strip() if (td / "summary.md").exists() else ""
+    copilot = spec.get("provider") == "copilot"
+    hint = None
+    if copilot and tinfo.get("status") == "failed" and re.search(r"sign.?in|signed in|login", summary, re.I):
+        hint = (f"Freehand's own advice does not apply inside the sandbox, which signs in with "
+                f"{KEY_FOR_PROVIDER['copilot']} only: check that it is {COPILOT_HINT.split(';')[0]}, "
+                f"and that it has not expired or been revoked")
     return {"id": d.name, "turn": turn, "phase": st.get("phase"), "status": tinfo.get("status"),
-            "result_status": res.get("status"), "summary": summary, "error": st.get("error"),
+            "result_status": res.get("status"), "summary": summary, "error": st.get("error"), "hint": hint,
             "seconds": tinfo.get("seconds"), "model": tinfo.get("model") or res.get("model"),
-            "usage": res.get("usage"), "cost_usd": cost_of(res.get("usage")), "out": spec.get("out"),
+            # Freehand knows no Copilot prices and reports 0; the real charge is AI Credits on the GitHub account
+            "usage": res.get("usage"), "cost_usd": None if copilot else cost_of(res.get("usage")),
+            "billed_by": "github-copilot" if copilot else "provider", "out": spec.get("out"),
             "out_files": out_files(spec["out"]) if spec.get("out") and Path(spec["out"]).exists() else [],
             "run_dir": str(d), "transcript_dir": str(d / "session"), "events": str(td / "events.jsonl")}
 
@@ -545,11 +571,17 @@ def print_result(d, turn=None, as_json=False):
         print(json.dumps(r, indent=2))
         return
     cost = f"  cost ${r['cost_usd']:.2f}" if isinstance(r["cost_usd"], (int, float)) else ""
+    u = r["usage"] if isinstance(r["usage"], dict) else {}
+    if r["billed_by"] == "github-copilot" and u.get("model_calls"):
+        cost = (f"  tokens {u.get('input_tokens', 0):,} in / {u.get('output_tokens', 0):,} out"
+                f" (Copilot AI Credits)")
     print(f"\n=== run {r['id']} turn {r['turn']}: {r['status'] or r['phase']}"
           f"{'  (' + str(r['seconds']) + 's)' if r['seconds'] else ''}{cost}  model {r['model'] or '?'}")
     if r["error"]:
         print(f"error: {r['error']}")
     print(r["summary"] or "(no summary)")
+    if r["hint"]:
+        print(f"fhvm: {r['hint']}")
     print(f"\noutput folder: {r['out']}")
     for name, size in r["out_files"][:50]:
         print(f"  {name}  ({size} bytes)")

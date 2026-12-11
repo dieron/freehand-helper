@@ -59,6 +59,8 @@ Docker-published port on the host after an attempted flush, and `--lan` opens it
 
 - **The API key.** The agent needs it to call the model, so it is in the VM (`~/.fhjob/secrets.env`). Anything
   running there can read it and send it out. Use a key with a spending limit, or a separate key for fhvm.
+  With the `copilot` provider this is a GitHub token: use a fine-grained one with only the Copilot Requests
+  permission, so it cannot touch your repositories, only spend your Copilot credits.
 - **Exfiltration of shared data.** The VM has internet access, which it needs for the model API. Anything you share,
   read-only included, can be sent anywhere on the internet. Do not share secrets or confidential data you would not
   give the model provider and the code the agent runs.

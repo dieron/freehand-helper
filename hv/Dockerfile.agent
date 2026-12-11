@@ -23,9 +23,13 @@ RUN (userdel -r ubuntu 2>/dev/null || true) \
 
 USER agent
 ARG FREEHAND_SPEC=git+https://github.com/microsoft/FreeHand
+# With the copilot extra, also fetch the Copilot SDK's runtime (~200 MB) once here rather than in every run. It
+# downloads before checking the sign-in, so no token is needed; "not signed in" is expected.
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
  && ~/.local/bin/uv tool install --python 3.12 "$FREEHAND_SPEC" \
- && ~/.local/bin/freehand --version
+ && ~/.local/bin/freehand --version \
+ && case "$FREEHAND_SPEC" in *copilot*) \
+      ~/.local/bin/freehand models --provider copilot >/dev/null 2>&1; du -sh ~/.cache/copilot-sdk ;; esac
 USER root
 WORKDIR /work
 

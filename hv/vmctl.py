@@ -115,7 +115,7 @@ runcmd:
   - [sh, -c, "echo FHVM_STAGE=packages-done > /dev/ttyS0"]
   - [runuser, -l, {user}, -c, "curl -LsSf https://astral.sh/uv/install.sh | sh"]
   - [runuser, -l, {user}, -c, "~/.local/bin/uv tool install --python 3.12 {spec}"]
-  - [sh, -c, "echo FHVM_FREEHAND_VERSION=$(runuser -l {user} -c '~/.local/bin/freehand --version') > /dev/ttyS0"]
+{warm}  - [sh, -c, "echo FHVM_FREEHAND_VERSION=$(runuser -l {user} -c '~/.local/bin/freehand --version') > /dev/ttyS0"]
   - [sh, -c, "systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service snapd.service snapd.socket snapd.seeded.service 2>/dev/null || true"]
   - [sh, -c, "runuser -l {user} -c 'test -x ~/.local/bin/freehand' && echo FHVM_BUILD_OK > /dev/ttyS0 || echo FHVM_BUILD_FAILED > /dev/ttyS0"]
   - [touch, /etc/cloud/cloud-init.disabled]
@@ -145,9 +145,14 @@ def cmd_build(args):
                    stdout=subprocess.DEVNULL)
     pubkey = open(f"{KEYS}/id_ed25519.pub").read().strip()
     extra_packages = "".join(f", {p}" for p in extra.replace(",", " ").split())
+    # With the copilot extra, fetch the Copilot SDK's runtime (~200 MB, into ~/.cache/copilot-sdk) now rather than in
+    # every run. It downloads before checking the sign-in, so this needs no token and just reports "not signed in".
+    warm = (f'  - [sh, -c, "runuser -l {GUEST_USER} -c \'~/.local/bin/freehand models --provider copilot\' '
+            f'>/dev/null 2>&1; echo FHVM_COPILOT_RUNTIME=$(du -sh ~{GUEST_USER}/.cache/copilot-sdk 2>&1) '
+            f'> /dev/ttyS0"]\n' if "copilot" in spec else "")
     with open(f"{work}/user-data", "w") as f:
         f.write(USER_DATA.format(user=GUEST_USER, pubkey=pubkey, spec=shlex.quote(spec),
-                                 extra_packages=extra_packages))
+                                 extra_packages=extra_packages, warm=warm))
     with open(f"{work}/meta-data", "w") as f:
         f.write(f"instance-id: fhvm-base-{int(time.time())}\nlocal-hostname: fhvm\n")
     subprocess.run(["cloud-localds", f"{work}/seed.iso", f"{work}/user-data", f"{work}/meta-data"], check=True)

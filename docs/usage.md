@@ -37,7 +37,7 @@ Builds what the current backend needs:
 | Option | Meaning |
 |---|---|
 | `--rebuild` | Replace an existing image. For `kvm`, refused while runs still use the base image. |
-| `--freehand-spec SPEC` | What `uv tool install` installs. Default `git+https://github.com/microsoft/FreeHand`. Pin it with e.g. `freehand-ai==0.1.5`. |
+| `--freehand-spec SPEC` | What `uv tool install` installs. Default `git+https://github.com/microsoft/FreeHand`. Pin it with e.g. `freehand-ai==0.1.5`. For [Copilot](#using-a-github-copilot-subscription), add the `copilot` extra. |
 | `--packages "a b c"` | Extra apt packages to bake in, e.g. `"nodejs npm golang"`. |
 | `--disk SIZE` | `kvm` only: virtual disk size, default `40G`. The disk is sparse, so only used space counts. |
 
@@ -56,7 +56,7 @@ fhvm run [options] -              # the task from stdin
 | `--out DIR` | `~/.fhvm/runs/<id>/out` | Host folder that receives everything the agent writes to `/out`. |
 | `--workdir PATH` | `/work` | Freehand's working directory in the guest. |
 | `--in-share` | | Start in the first `--rw` folder instead. |
-| `--provider P` | from `~/.freehand/config.json`, else `anthropic` | `anthropic`, `openai-responses`, `openai-chat`. |
+| `--provider P` | from `~/.freehand/config.json`, else `anthropic` | `anthropic`, `openai-responses`, `openai-chat`, `copilot` (see below). |
 | `--model M` | Freehand's default for the provider | E.g. `claude-opus-5-5`. |
 | `--effort E` | Freehand's default | `none`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `--key-env NAME` | | Also pass this API key variable into the VM. Repeatable. |
@@ -73,13 +73,49 @@ The API key comes from the environment variable (e.g. `ANTHROPIC_API_KEY`), or f
 `freehand login` saved in `~/.freehand/auth.json` on the machine running fhvm. ChatGPT sign-in is not supported,
 only API keys.
 
+### Using a GitHub Copilot subscription
+
+Freehand's `copilot` provider (experimental in Freehand) uses GitHub's official Copilot SDK, so runs draw on your
+Copilot plan's monthly AI Credits instead of a separate API bill. Use a personal plan (Free, Pro, Pro+, Max; Free
+offers only the `auto` model). Freehand's docs say it refuses Business and Enterprise seats for now, because it does
+not yet handle organization policies. Tested with Freehand 0.1.5 and Copilot SDK 2.0.6 on both backends.
+
+1. **Build with the `copilot` extra.** This also pre-fetches the SDK's ~200 MB runtime into the image, so runs do
+   not download it:
+   ```bash
+   fhvm build --rebuild --freehand-spec 'freehand-ai[copilot] @ git+https://github.com/microsoft/FreeHand'
+   ```
+   (`'freehand-ai[copilot]'` installs the PyPI release instead.)
+2. **Create a token.** On GitHub: Settings, Developer settings, Personal access tokens, **Fine-grained tokens**.
+   Resource owner: your personal account; repository access: public repositories (read-only); account permission
+   **Copilot Requests**, nothing else; a short expiry. Classic `ghp_` tokens do not work. The browser sign-in of
+   `freehand login copilot` does not help here: it stays on the host and never reaches the sandbox.
+3. **Run with it** in `COPILOT_GITHUB_TOKEN`:
+   ```bash
+   export COPILOT_GITHUB_TOKEN=github_pat_...      # or keep it in a mode-600 file and `set -a; . file; set +a`
+   fhvm run --provider copilot --model claude-sonnet-5.5 --ro ~/proj "..."
+   ```
+   `freehand models --provider copilot` (on the host, with the token exported) lists the models your plan offers.
+   `fhvm run` refuses to start without the token, and `fhvm doctor` checks it when Copilot is your default
+   provider.
+
+Notes:
+
+- **Cost.** Freehand has no Copilot prices, so `fhvm result` shows the run's tokens instead of a dollar figure, and
+  `--json` gives `"cost_usd": null, "billed_by": "github-copilot"`. The real charge is on GitHub's billing page. An
+  agent sends its whole transcript on every model call, so long runs on large models use credits quickly.
+- **The token is in the sandbox** like any provider key (see [security.md](security.md)). A token limited to
+  Copilot Requests cannot read your repositories, but anything in the sandbox could use it to spend your credits.
+- `send` follow-ups stay on Copilot: the session keeps its provider.
+- Every container-backend run shares the device ID the SDK wrote into the image at build time.
+
 ### Following a run
 
 | Command | What |
 |---|---|
 | `fhvm wait ID [--timeout S] [-q]` | Stream progress until the current turn ends, then print the result. |
 | `fhvm logs ID [-f] [--turn N]` | What the agent did so far: one line per command it ran, plus its messages. |
-| `fhvm result ID [--turn N] [--json]` | Summary, status, time, cost, model, and the files in the output folder. |
+| `fhvm result ID [--turn N] [--json]` | Summary, status, time, cost (for Copilot: tokens), model, and the files in the output folder. |
 | `fhvm status ID` | Raw `status.json`, with phase, boot time and the last turn's usage. |
 | `fhvm list` | All runs: ID, phase, kept or not, first line of the task. |
 
@@ -173,6 +209,7 @@ fhvm run --ro ~/proj --out ~/review "In /work/proj, make the failing tests pass.
 | `doctor` picks `container` on a machine that should have KVM | `/dev/kvm` is missing. On WSL2, set `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown`. |
 | A shared folder looks empty (macOS) | It is outside Docker Desktop's file-sharing paths. See [platforms.md](platforms.md#macos). |
 | Run stays in `booting`, then `failed` | `serial.log` in the run directory (VM console) and `qemu.log`. |
+| `GitHub Copilot sign-in was not accepted` | The sandbox signs in only with `COPILOT_GITHUB_TOKEN`: check that it is fine-grained, has Copilot Requests, and has not expired. Ignore the advice to run `freehand login copilot`. |
 | `failed` with nothing in `events.jsonl` | `turns/1/activity.log`: Freehand's own error, often the API key or the model name. |
 | `no-result` status | Freehand was killed before it printed its result (timeout or stop). The partial text is in `summary.md`. |
 | Paths with backslashes not found | Call through `wsl.exe --exec` (see above). |
