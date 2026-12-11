@@ -688,7 +688,7 @@ def cmd_send(a):
     turn = latest_turn(d) + 1
     (d / "turns" / str(turn)).mkdir(parents=True)
     (d / "turns" / str(turn) / "task.md").write_text(task + "\n", encoding="utf-8")
-    opts = {k: v for k, v in (("model", a.model), ("effort", a.effort)) if v}
+    opts = {k: v for k, v in (("model", a.model), ("effort", a.effort), ("new", a.new)) if v}
     (d / "turns" / str(turn) / "opts.json").write_text(json.dumps(opts))
     # picked up by the run's own main process (not `docker exec`, whose processes would keep NET_ADMIN)
     (d / "turns" / str(turn) / "request").write_text("")
@@ -1048,7 +1048,7 @@ def client_main(a, host, rec):
         push(rec)
         args = ["send", rec["id"]] + [x for opt in ("model", "effort") if getattr(a, opt)
                                       for x in (f"--{opt}", getattr(a, opt))]
-        args += [f for f, on in (("--detach", a.detach), ("--quiet", a.quiet)) if on]
+        args += [f for f, on in (("--detach", a.detach), ("--quiet", a.quiet), ("--new", a.new)) if on]
         if a.wait_timeout:
             args += ["--wait-timeout", str(a.wait_timeout)]
         if a.detach:
@@ -1160,6 +1160,8 @@ def main():
     se.add_argument("-t", "--task-file")
     se.add_argument("--model", help="model for this turn")
     se.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh", "max"])
+    se.add_argument("--new", action="store_true",
+                    help="start a fresh Freehand session in the same VM instead of continuing the last one")
     se.add_argument("--detach", "-d", action="store_true")
     se.add_argument("--wait-timeout", type=int, default=0)
     se.add_argument("--quiet", "-q", action="store_true")

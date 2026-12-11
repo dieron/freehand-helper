@@ -280,13 +280,22 @@ def mount_script(spec):
     return "\n".join(lines) + "\n"
 
 
+def turn_opts(n):
+    """What `fhvm send` asked for this follow-up turn: model, effort, and new (start a fresh session)."""
+    return (read_json(f"{VM}/turns/{n}/opts.json", {}) or {}) if n > 1 else {}
+
+
+def fresh_session(n):
+    return n == 1 or bool(turn_opts(n).get("new"))
+
+
 def turn_script(spec, n):
     fh = ["freehand", "-p", "-", "--json"]
     opts = dict(spec)
-    if n > 1:
+    if not fresh_session(n):
         fh.append("-c")      # the session keeps its provider; model/effort may change per turn
         opts.pop("provider", None)
-        opts.update(read_json(f"{VM}/turns/{n}/opts.json", {}) or {})
+    opts.update({k: v for k, v in turn_opts(n).items() if k in ("model", "effort")})
     for flag, key in (("--provider", "provider"), ("--model", "model"), ("--effort", "effort")):
         if opts.get(key):
             fh += [flag, opts[key]]
@@ -394,7 +403,7 @@ def run_turn(spec, n):
     turn_dir = f"{VM}/turns/{n}"
     os.makedirs(turn_dir, exist_ok=True)
     task = open(f"{turn_dir}/task.md", encoding="utf-8").read()
-    body = (preamble(spec) + task) if n == 1 else task
+    body = (preamble(spec) + task) if fresh_session(n) else task      # a fresh session needs the header again
     put(f".fhjob/turn-{n}.md", body.encode())
     put(f".fhjob/turn-{n}.sh", turn_script(spec, n).encode(), mode="700")
     set_status(phase="running", turn=n, turn_started=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
