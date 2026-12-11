@@ -81,3 +81,56 @@ Notes:
 - The image is built for the Mac's own architecture (arm64 on Apple Silicon). Freehand is pure Python, and most
   apt packages exist for arm64.
 - Not yet tested on a real Mac. The container backend itself was tested end to end on Linux (WSL2).
+
+## Remote hosts
+
+The sandbox can run on another Linux machine, for example a spare PC or a home server, while you call fhvm here as
+usual. Give the host with `--host` on any command, or set `FHVM_HOST`:
+
+```bash
+fhvm --host devbox doctor
+fhvm --host devbox build
+fhvm --host devbox run --ro ~/code/proj --rw ~/code/scratch --out ~/results "..."
+fhvm wait <id>              # commands on that run go to its host by themselves
+```
+
+`HOST` is anything `ssh` accepts: an alias from `~/.ssh/config` or `user@address`. On Windows, fhvm runs in WSL,
+whose ssh has its own config and keys. To use the Windows ones (your existing aliases and authorized key) instead,
+set `FHVM_SSH` to Windows' ssh client:
+
+```bash
+export FHVM_SSH=/mnt/c/Windows/System32/OpenSSH/ssh.exe     # in WSL, e.g. in ~/.profile
+```
+
+rsync then runs over it as well. OpenSSH for Windows cannot share one connection between calls, so each step opens
+its own; a run makes about ten.
+
+**What the host needs:** the same as a local Linux machine (Docker with your user in the `docker` group; `/dev/kvm`
+for the `kvm` backend, otherwise it uses `container`), plus `python3` and `rsync`. fhvm copies itself to
+`~/.fhvm/src` on the host on every call, so the host never needs a checkout or updates. The host picks its own
+backend, and `FHVM_BACKEND` set here is passed on.
+
+**What this machine needs:** `ssh` and `rsync`, and SSH key login to the host (fhvm uses `BatchMode`, so it never
+prompts for a password).
+
+**How files move:**
+
+- `run` copies every `--ro`/`--rw` folder to `~/.fhvm/stage/<id>/s<n>` on the host, and the sandbox shares those
+  copies the usual way. The folders' guest paths are the same as for a local run.
+- When a turn ends (`run`, `wait` or `send` returning, or `result` on a finished run), fhvm copies `/out` to `--out`
+  here (default `~/.fhvm/remote/<id>/out`), and each `--rw` folder back over the local one, deletions included.
+- If a `--rw` folder changed **here** while the agent worked, it is not overwritten: fhvm says so and leaves the
+  agent's version on the host. `fhvm pull <id> --force` takes the agent's version; otherwise copy what you need from
+  the host path it prints.
+- Before a follow-up (`send`), local edits to the shared folders are sent up first.
+- `fhvm pull <id>` copies everything back again at any time once the turn is over.
+- `fhvm rm <id>` deletes the run and its copies on the host, and the record here.
+
+**API key:** taken from this machine (environment or `freehand login` here), written to a mode-600 file in the
+run's stage folder on the host, read and deleted by fhvm there as the run starts. If this machine has no key, the
+host's own is used.
+
+Runs live on the host: `fhvm --host devbox list` lists them there. `fhvm list` here adds one line for each run this
+machine started elsewhere.
+
+Ctrl-C while waiting only stops the waiting; the run goes on, and `fhvm wait <id>` resumes it and the copy-back.

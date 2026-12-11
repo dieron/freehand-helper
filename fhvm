@@ -19,6 +19,11 @@ Backends (auto-detected, FHVM_BACKEND=kvm|container to force one):
   fhvm shell ID                             SSH into a kept VM
   fhvm stop ID                              power off a running/kept VM
   fhvm rm ID | --finished                   delete a run's directory
+  fhvm pull ID [--force]                    remote runs: copy /out and read-write folders back here
+
+Remote hosts: `--host HOST` (any command) or FHVM_HOST=HOST runs the sandbox on another Linux machine over SSH.
+Shared folders are copied there, and /out and read-write folders are copied back when a turn ends. Commands on a
+run started that way go to its host by themselves.
 
 Run `fhvm run -h` for the options of a task.
 """
@@ -29,6 +34,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,6 +45,8 @@ HERE = Path(os.path.realpath(__file__)).parent
 HV_DIR = HERE / "hv"
 STATE = Path(os.environ.get("FHVM_HOME", Path.home() / ".fhvm"))
 IMAGES, RUNS, KEYS = STATE / "images", STATE / "runs", STATE / "ssh"
+STAGE = STATE / "stage"      # on a host: copies of a remote client's shared folders and /out, one folder per run
+REMOTE = STATE / "remote"    # on a client: one folder per run started on another host (record.json, out/)
 FREEHAND_HOME = Path(os.environ.get("FREEHAND_HOME", Path.home() / ".freehand"))
 TERMINAL = {"done", "failed", "timeout", "stopped", "lost"}
 PASSTHROUGH_ENV = ("FHVM_KEEP_DISK", "FHVM_CLOUD_URL", "FHVM_BUILD_TIMEOUT")
@@ -191,19 +199,27 @@ def to_linux_path(p):
     return os.path.abspath(os.path.expanduser(p))
 
 
-def provider_key(provider, extra_names):
-    """{NAME: value} of the API keys to hand the sandbox, from the environment or Freehand's saved keys."""
-    names = [n for n in [KEY_FOR_PROVIDER.get(provider, None)] + list(extra_names) if n]
+def key_names(provider, extra_names):
+    return [n for n in [KEY_FOR_PROVIDER.get(provider, None)] + list(extra_names) if n]
+
+
+def find_keys(names):
+    """({NAME: value} found in the environment or Freehand's saved keys, [names not found])."""
     saved = (read_json(FREEHAND_HOME / "auth.json", {}) or {}).get("api_keys") or {}
-    out = {}
-    for n in names:
-        v = os.environ.get(n) or saved.get(n)
-        if not v and n == KEY_FOR_PROVIDER["copilot"]:
-            die(f"no {n}: export {COPILOT_HINT}")
-        if not v:
-            die(f"no {n}: export it, or save it with `freehand login` on this machine")
-        out[n] = v
-    return out
+    found = {n: os.environ.get(n) or saved.get(n) for n in names}
+    return {n: v for n, v in found.items() if v}, [n for n, v in found.items() if not v]
+
+
+def provider_key(provider, extra_names, given=None):
+    """{NAME: value} of the API keys to hand the sandbox: `given` (from a remote client), then the environment or
+    Freehand's saved keys."""
+    given = given or {}
+    found, missing = find_keys([n for n in key_names(provider, extra_names) if n not in given])
+    if missing and missing[0] == KEY_FOR_PROVIDER["copilot"]:
+        die(f"no {missing[0]}: export {COPILOT_HINT}")
+    if missing:
+        die(f"no {missing[0]}: export it, or save it with `freehand login` on this machine")
+    return {**found, **given}
 
 
 def default_provider():
@@ -238,9 +254,12 @@ def cmd_doctor(a):
     prov = default_provider()
     name = KEY_FOR_PROVIDER.get(prov)
     saved = (read_json(FREEHAND_HOME / "auth.json", {}) or {}).get("api_keys") or {}
-    have = bool(name and (os.environ.get(name) or saved.get(name)))
+    client = [n for n in os.environ.get("FHVM_CLIENT_KEYS", "").split(",") if n]
+    have = bool(name and (name in client or os.environ.get(name) or saved.get(name)))
     if have:
-        detail = f"{name} from {'environment' if os.environ.get(name) else 'freehand auth.json'}"
+        src = ("the remote client" if name in client else "environment" if os.environ.get(name)
+               else "freehand auth.json")
+        detail = f"{name} from {src}"
     elif prov == "copilot":
         detail = f"export {name}: {COPILOT_HINT}"
     else:
@@ -378,6 +397,10 @@ def read_task(a):
     die("no task: give it as text, -t FILE, or - for stdin")
 
 
+def new_run_id():
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+
+
 def cmd_run(a):
     if not base_info():
         die("nothing built yet for the " + backend() + " backend: run `fhvm build` first (one time, a few minutes)")
@@ -393,9 +416,19 @@ def cmd_run(a):
     used = set()
     shares = [parse_share(s, "ro", used) for s in a.ro] + [parse_share(s, "rw", used) for s in a.rw]
     provider = a.provider or default_provider()
-    keys = provider_key(provider, a.key_env)
+    given = {}
+    if a.keys_file:      # written by a remote client (see client_run); read once, then deleted
+        kf = Path(a.keys_file)
+        for line in kf.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k and v:
+                given[k] = json.loads(v)
+        kf.unlink()
+    keys = provider_key(provider, a.key_env, given)
 
-    rid = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+    rid = a.run_id or new_run_id()
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4}", rid) or (RUNS / rid).exists():
+        die(f"bad or existing run id {rid!r}")
     d = RUNS / rid
     (d / "turns" / "1").mkdir(parents=True)
     out = Path(to_linux_path(a.out)) if a.out else d / "out"
@@ -611,11 +644,15 @@ def cmd_status(a):
 
 def cmd_list(a):
     runs = list_runs()
-    if not runs:
+    remote = sorted(REMOTE.glob("*/record.json")) if REMOTE.exists() else []
+    if not runs and not remote:
         print("no runs")
     for r in runs:
         print(f"{r['id']}  {r['phase']:<9} {'keep ' if r['spec'].get('keep') else '     '}"
               f"{r['spec'].get('task_head', '')[:70]}")
+    for f in remote:
+        rec = read_json(f, {}) or {}
+        print(f"{rec.get('id')}  on {rec.get('host'):<10} {rec.get('task_head', '')[:60]}")
     return 0
 
 
@@ -720,15 +757,342 @@ def cmd_rm(a):
             info(f"skipping {d.name}: still running (fhvm stop it first)")
             continue
         shutil.rmtree(d)
+        shutil.rmtree(STAGE / d.name, ignore_errors=True)
         print(f"removed {d.name}")
     return 0
+
+
+# ---------------------------------------------------------------- remote hosts (client side)
+#
+# With --host HOST (or FHVM_HOST), this machine is only the client. fhvm copies itself to HOST:~/.fhvm/src, copies
+# the shared folders to HOST:~/.fhvm/stage/<id>/s<i>, and runs `fhvm run` there on those copies. When a turn ends it
+# copies /out back, and the read-write folders too, unless the local folder changed meanwhile. The run's state lives
+# on HOST; here REMOTE/<id>/record.json remembers the host and the mapping, so later commands on the id go there.
+
+SRC_ON_HOST = ".fhvm/src/fhvm"       # relative to the host user's home, where ssh starts
+# the ssh client; on WSL, FHVM_SSH=/mnt/c/Windows/System32/OpenSSH/ssh.exe uses Windows' ssh config and keys
+SSH = os.environ.get("FHVM_SSH") or "ssh"
+
+
+def ssh_opts():
+    opts = ["-o", "BatchMode=yes"]
+    if os.path.basename(SSH) == "ssh":     # OpenSSH for Windows has no connection sharing
+        KEYS.mkdir(parents=True, exist_ok=True)
+        os.chmod(KEYS, 0o700)
+        # one connection per host for the many short calls of a run (deploy, upload, start, status, download)
+        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={KEYS}/cm-%C", "-o", "ControlPersist=120"]
+    return opts
+
+
+def rsh(host, line, *, tty=False, input=None, capture=False, check=True):
+    """Run a shell command line on HOST."""
+    kw = {"text": True}
+    if capture:
+        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if input is not None:
+        kw["input"] = input
+    r = subprocess.run([SSH, "-t" if tty else "-T", *ssh_opts(), host, line], **kw)
+    if check and r.returncode != 0:
+        die(f"{host}: {(r.stderr or '').strip() or 'ssh exited ' + str(r.returncode)}", 1)
+    return r
+
+
+def rsync(src, dst, *, delete=False, check=True, extra=()):
+    # -rlt plus executability: owners and full modes mean nothing across machines (and on /mnt/c)
+    cmd = ["rsync", "-rltE", "--partial", "-e", shlex.join([SSH, *ssh_opts()]), *extra,
+           *(["--delete"] if delete else []), src, dst]
+    r = subprocess.run(cmd)
+    if check and r.returncode != 0:
+        die(f"copy {src} -> {dst} failed (rsync exit {r.returncode})", 1)
+    return r.returncode
+
+
+_deployed = {}
+
+
+def deploy(host):
+    """Copy fhvm (this file and hv/) to the host; return the host user's home."""
+    if host in _deployed:
+        return _deployed[host]
+    if not shutil.which("rsync") or not shutil.which(SSH):
+        die(f"remote hosts need {SSH} and rsync on this machine")
+    r = rsh(host, "mkdir -p .fhvm/src .fhvm/stage && command -v rsync >/dev/null && command -v python3 >/dev/null "
+            "&& echo \"$HOME\"", capture=True, check=False)
+    if r.returncode != 0:
+        die(f"cannot use host {host}: {r.stderr.strip() or 'it needs rsync and python3'}", 2)
+    rsync(f"{HERE}/./fhvm", f"{host}:.fhvm/src/", extra=["-R"])
+    rsync(f"{HV_DIR}/", f"{host}:.fhvm/src/hv/", delete=True)
+    _deployed[host] = r.stdout.strip().splitlines()[-1]
+    return _deployed[host]
+
+
+def host_env(extra=None):
+    env = {v: os.environ[v] for v in PASSTHROUGH_ENV + ("FHVM_BACKEND",) if os.environ.get(v)}
+    env.update(extra or {})
+    return " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+
+
+def on_host(host, args, *, tty=False, input=None, capture=False, env=None):
+    """Run fhvm on the host with these arguments; return the CompletedProcess."""
+    deploy(host)
+    line = f"{host_env(env)} python3 {SRC_ON_HOST} {shlex.join(args)}".strip()
+    return rsh(host, line, tty=tty, input=input, capture=capture, check=False)
+
+
+def tree_sig(path):
+    """Fingerprint of a folder (names, sizes, mtimes), to see whether it changed since we last synced it."""
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(path):
+        dirs.sort()
+        for n in sorted(files):
+            p = os.path.join(root, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            h.update(f"{os.path.relpath(p, path)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def record_path(rid):
+    return REMOTE / rid / "record.json"
+
+
+def find_record(rid):
+    if not rid or not REMOTE.exists():
+        return None
+    if record_path(rid).exists():
+        return read_json(record_path(rid))
+    m = [p for p in REMOTE.glob(f"{rid}*") if (p / "record.json").exists()]
+    return read_json(m[0] / "record.json") if len(m) == 1 else None
+
+
+def save_record(rec):
+    record_path(rec["id"]).parent.mkdir(parents=True, exist_ok=True)
+    record_path(rec["id"]).write_text(json.dumps(rec, indent=2))
+
+
+def remote_phase(rec):
+    r = on_host(rec["host"], ["status", rec["id"]], capture=True)
+    try:
+        return json.loads(r.stdout).get("phase")
+    except ValueError:
+        return None
+
+
+def pull(rec, force=False, quiet=False):
+    """Copy /out and the read-write folders back from the host. A read-write folder that changed here since it was
+    uploaded is left alone (unless force), so neither side's changes are lost silently."""
+    host, stage = rec["host"], rec["stage"]
+    phase = remote_phase(rec)
+    for _ in range(45):        # a VM still powering off after its last turn: the files are final, wait for it
+        if phase != "stopping" or force:
+            break
+        time.sleep(2)
+        phase = remote_phase(rec)
+    if phase not in TERMINAL | {"idle"} and not force:
+        info(f"{rec['id']} is {phase or 'unknown'} on {host}; copy back when it is done (or --force)")
+        return 1
+    Path(rec["out"]).mkdir(parents=True, exist_ok=True)
+    ok = rsync(f"{host}:{stage}/out/", rec["out"] + "/", check=False) == 0
+    if not quiet:
+        info(f"output copied to {rec['out']}" if ok else f"could not copy {host}:{stage}/out")
+    for s in rec["shares"]:
+        if s["mode"] != "rw":
+            continue
+        if tree_sig(s["local"]) != s["sig"] and not force:
+            s["pending"] = True
+            info(f"NOT copied back: {s['local']} changed here during the run. The agent's version is at "
+                 f"{host}:{s['stage']}; `fhvm pull {rec['id']} --force` overwrites the local folder with it")
+            continue
+        if rsync(f"{host}:{s['stage']}/", s["local"] + "/", delete=True, check=False) != 0:
+            s["pending"] = True
+            info(f"could not copy back {s['local']} from {host}:{s['stage']}")
+            ok = False
+            continue
+        s["sig"], s["pending"] = tree_sig(s["local"]), False
+        if not quiet:
+            info(f"read-write folder updated: {s['local']}")
+    save_record(rec)
+    return 0 if ok and not any(s.get("pending") for s in rec["shares"]) else 1
+
+
+def push(rec):
+    """Before a follow-up: send local edits made since the last sync up to the host's copies."""
+    for s in rec["shares"]:
+        if s.get("pending"):
+            die(f"{s['local']} has the agent's changes still on {rec['host']} (not copied back); "
+                f"`fhvm pull {rec['id']} --force` first, or move your local edits aside")
+        if tree_sig(s["local"]) != s["sig"]:
+            info(f"sending your changes in {s['local']}")
+            rsync(s["local"] + "/", f"{rec['host']}:{s['stage']}/", delete=True)
+            s["sig"] = tree_sig(s["local"])
+    save_record(rec)
+
+
+def show_host_output(rec, text):
+    """The host prints its own paths; show ours."""
+    for s in rec["shares"]:
+        text = text.replace(s["stage"], s["local"])
+    text = text.replace(f"{rec['stage']}/out", rec["out"])
+    text = re.sub(r"^run dir: (\S+)", lambda m: f"run dir: {rec['host']}:{m.group(1)}", text, flags=re.M)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def client_run(a, host):
+    task = read_task(a).strip()
+    if not task:
+        die("the task is empty")
+    used = set()
+    shares = [parse_share(s, "ro", used) for s in a.ro] + [parse_share(s, "rw", used) for s in a.rw]
+    provider = a.provider or default_provider()
+    keys, missing = find_keys(key_names(provider, a.key_env))
+    home = deploy(host)
+    rid = new_run_id()
+    stage = f"{home}/.fhvm/stage/{rid}"
+    out = to_linux_path(a.out) if a.out else str(REMOTE / rid / "out")
+    Path(out).mkdir(parents=True, exist_ok=True)
+    rec = {"id": rid, "host": host, "stage": stage, "out": out, "shares": [], "task_head": task.splitlines()[0][:120],
+           "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    rsh(host, f"umask 077; mkdir -p {shlex.quote(stage)}/out")
+    for i, s in enumerate(shares):
+        info(f"copying {s['host']} to {host} ...")
+        rsync(s["host"] + "/", f"{host}:{stage}/s{i}/")
+        rec["shares"].append({"local": s["host"], "stage": f"{stage}/s{i}", "guest": s["guest"], "mode": s["mode"],
+                              "sig": tree_sig(s["host"])})
+    save_record(rec)
+    args = ["run", "--run-id", rid, "--provider", provider, "--out", f"{stage}/out", "--detach",
+            "--cpus", str(a.cpus), "--mem", str(a.mem), "--timeout", str(a.timeout)]
+    for s in rec["shares"]:
+        args += [f"--{s['mode']}", f"{s['stage']}:{s['guest']}"]
+    for opt in ("model", "effort", "workdir"):
+        if getattr(a, opt):
+            args += [f"--{opt}", getattr(a, opt)]
+    args += [f for f, on in (("--keep", a.keep), ("--lan", a.lan), ("--in-share", a.in_share)) if on]
+    for n in missing:      # not here: the host may have it
+        args += ["--key-env", n]
+    if keys:
+        rsh(host, f"umask 077; cat > {shlex.quote(stage)}/keys.env",
+            input="".join(f"{k}={json.dumps(v)}\n" for k, v in keys.items()))
+        args += ["--keys-file", f"{stage}/keys.env"]
+    r = on_host(host, args + ["-"], input=task, capture=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        rsh(host, f"rm -rf {shlex.quote(stage)}", check=False)
+        shutil.rmtree(REMOTE / rid, ignore_errors=True)
+        return r.returncode
+    show_host_output(rec, "\n".join(ln for ln in r.stdout.splitlines() if ln.strip() != rid) + "\n")
+    info(f"  on host {host}; output comes back to {out}")
+    if a.detach:
+        print(rid)
+        return 0
+    return client_wait(rec, ["wait", rid] + (["--timeout", str(a.wait_timeout)] if a.wait_timeout else [])
+                       + (["-q"] if a.quiet else []))
+
+
+def client_wait(rec, args, input=None):
+    """Run a waiting command (wait, send) on the host, streaming it with our paths in place of the host's, then
+    copy results back."""
+    deploy(rec["host"])
+    pr = subprocess.Popen([SSH, "-T", *ssh_opts(), rec["host"], f"python3 {SRC_ON_HOST} {shlex.join(args)}"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    pr.stdin.write(input or "")
+    pr.stdin.close()
+    for line in pr.stdout:
+        show_host_output(rec, line)
+    r = subprocess.CompletedProcess(args, pr.wait())
+    if r.returncode in (0, 1):
+        pull(rec)
+    elif r.returncode == 3:
+        info(f"`fhvm wait {rec['id']}` keeps waiting; results are copied back then")
+    return r.returncode
+
+
+def strip_host(argv):
+    out, skip = [], False
+    for x in argv:
+        if skip:
+            skip = False
+        elif x == "--host":
+            skip = True
+        elif not x.startswith("--host="):
+            out.append(x)
+    return out
+
+
+def client_main(a, host, rec):
+    argv = strip_host(sys.argv[1:])
+    if a.cmd == "doctor":
+        info(f"  host: {host}  (via {SSH})")
+        r = rsh(host, "true", capture=True, check=False)
+        info(f"  [{'ok' if r.returncode == 0 else '!!'}] ssh {host}{'' if r.returncode == 0 else ': ' + r.stderr.strip()}")
+        if r.returncode != 0:
+            return 1
+        keys, _ = find_keys(key_names(default_provider(), []))
+        return on_host(host, ["doctor"], env={"FHVM_CLIENT_KEYS": ",".join(keys)}).returncode
+    if a.cmd == "run":
+        return client_run(a, host)
+    if a.cmd == "pull":
+        if not rec:
+            die(f"no run {a.id!r} started from this machine on a remote host")
+        return pull(rec, force=a.force)
+    if a.cmd == "shell":
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        deploy(host)
+        os.execvp(SSH, [SSH, "-t" if tty else "-T", *ssh_opts(), host, f"python3 {SRC_ON_HOST} {shlex.join(argv)}"])
+    if rec and a.cmd == "wait":
+        return client_wait(rec, argv)
+    if rec and a.cmd == "send":
+        task = read_task(a).strip()
+        push(rec)
+        args = ["send", rec["id"]] + [x for opt in ("model", "effort") if getattr(a, opt)
+                                      for x in (f"--{opt}", getattr(a, opt))]
+        args += [f for f, on in (("--detach", a.detach), ("--quiet", a.quiet)) if on]
+        if a.wait_timeout:
+            args += ["--wait-timeout", str(a.wait_timeout)]
+        if a.detach:
+            return on_host(host, args + ["-"], input=task).returncode
+        return client_wait(rec, args + ["-"], input=task)
+    if rec and a.cmd == "result":
+        if remote_phase(rec) in TERMINAL | {"idle"}:
+            pull(rec, quiet=True)
+        if a.json:
+            r = on_host(host, argv, capture=True)
+            if r.returncode != 0:
+                sys.stderr.write(r.stderr)
+                return r.returncode
+            res = json.loads(r.stdout)
+            res.update(host=host, out=rec["out"], out_files=out_files(rec["out"]),
+                       shares=[{k: s[k] for k in ("local", "guest", "mode")} | {"pending": bool(s.get("pending"))}
+                               for s in rec["shares"]])
+            print(json.dumps(res, indent=2))
+            return 0
+        r = on_host(host, argv, capture=True)
+        show_host_output(rec, r.stdout)
+        sys.stderr.write(r.stderr)
+        return r.returncode
+    r = on_host(host, argv, input="" if a.cmd != "send" else None, capture=a.cmd == "rm")
+    if a.cmd == "rm":
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        for line in r.stdout.splitlines():
+            if line.startswith("removed "):
+                shutil.rmtree(REMOTE / line.split()[1], ignore_errors=True)
+    return r.returncode
 
 
 # ---------------------------------------------------------------- main
 
 def main():
     p = argparse.ArgumentParser(prog="fhvm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    host_help = "run on this Linux machine over SSH (an ssh host or user@host; default $FHVM_HOST)"
+    p.add_argument("--host", help=host_help)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--host", default=argparse.SUPPRESS, help=host_help)
     sub = p.add_subparsers(dest="cmd", required=True)
+    _add = sub.add_parser
+    sub.add_parser = lambda *x, **k: _add(*x, parents=[common], **k)
 
     sub.add_parser("doctor", help="check the setup").set_defaults(fn=cmd_doctor)
 
@@ -763,6 +1127,8 @@ def main():
     r.add_argument("--detach", "-d", action="store_true", help="print the run ID and return at once")
     r.add_argument("--wait-timeout", type=int, default=0, help="stop waiting (not the run) after S seconds")
     r.add_argument("--quiet", "-q", action="store_true", help="do not stream progress while waiting")
+    r.add_argument("--run-id", help=argparse.SUPPRESS)       # set by a remote client
+    r.add_argument("--keys-file", help=argparse.SUPPRESS)    # set by a remote client
     r.set_defaults(fn=cmd_run)
 
     w = sub.add_parser("wait", help="wait for a run")
@@ -813,6 +1179,12 @@ def main():
     rm.add_argument("--finished", action="store_true")
     rm.set_defaults(fn=cmd_rm)
 
+    pl = sub.add_parser("pull", help="remote runs: copy /out and read-write folders back")
+    pl.add_argument("id")
+    pl.add_argument("--force", action="store_true",
+                    help="also while running, and overwrite read-write folders that changed here")
+    pl.set_defaults(fn=lambda a: die(f"no run {a.id!r} started from this machine on a remote host"))
+
     # argparse stops filling `task` (nargs=*) at the first option, so `send ID --effort low "text"` leaves the text
     # over: take leftover words back as the task
     a, extra = p.parse_known_args()
@@ -820,6 +1192,10 @@ def main():
         if a.cmd not in ("run", "send") or any(x.startswith("-") and x != "-" for x in extra):
             p.error(f"unrecognized arguments: {' '.join(extra)}")
         a.task = list(a.task or []) + extra
+    rec = find_record(getattr(a, "id", None))
+    host = rec["host"] if rec else (a.host or os.environ.get("FHVM_HOST") or None)
+    if host and host != "local":
+        sys.exit(client_main(a, host, rec))
     sys.exit(a.fn(a))
 
 
