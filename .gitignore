@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+# run state lives in ~/.fhvm, never in the checkout; ignore stray local copies just in case
+.fhvm/
+*.qcow2
+secrets.env
+# Claude Code's local state and session worktrees
+.claude/

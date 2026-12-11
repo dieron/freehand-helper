@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""fhvm - run the Freehand coding agent in a throwaway sandbox (WSL2, Linux, macOS).
+
+Each task gets a fresh sandbox. Only the folders you name are shared into it (read-only or read-write), results come
+back through an output folder plus Freehand's final summary, and the sandbox is deleted afterwards. No sudo needed.
+
+Backends (auto-detected, FHVM_BACKEND=kvm|container to force one):
+  kvm        a QEMU/KVM Ubuntu VM per task, QEMU running in a Docker container with /dev/kvm (x86-64 Linux, WSL2)
+  container  a fresh Ubuntu container per task (macOS, inside Docker Desktop's VM; Linux without KVM)
+
+  fhvm doctor                               check Docker, KVM, base image and API key
+  fhvm build [--rebuild]                    build the base VM image / agent image (once, a few minutes)
+  fhvm run [options] TASK | -t FILE | -     start a task (waits unless --detach)
+  fhvm wait ID [--timeout S]                wait for a task, streaming progress
+  fhvm status [ID] | list                   phase of one run / all runs
+  fhvm logs ID [-f]                         what the agent has done so far
+  fhvm result ID [--json]                   summary, files in the output folder, cost
+  fhvm send ID TASK                         follow-up message to a VM started with --keep
+  fhvm shell ID                             SSH into a kept VM
+  fhvm stop ID                              power off a running/kept VM
+  fhvm rm ID | --finished                   delete a run's directory
+
+Run `fhvm run -h` for the options of a task.
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+HV_DIR = HERE / "hv"
+STATE = Path(os.environ.get("FHVM_HOME", Path.home() / ".fhvm"))
+IMAGES, RUNS, KEYS = STATE / "images", STATE / "runs", STATE / "ssh"
+FREEHAND_HOME = Path(os.environ.get("FREEHAND_HOME", Path.home() / ".freehand"))
+TERMINAL = {"done", "failed", "timeout", "stopped", "lost"}
+PASSTHROUGH_ENV = ("FHVM_KEEP_DISK", "FHVM_CLOUD_URL", "FHVM_BUILD_TIMEOUT")
+KEY_FOR_PROVIDER = {"anthropic": "ANTHROPIC_API_KEY", "openai-responses": "OPENAI_API_KEY",
+                    "openai": "OPENAI_API_KEY", "openai-chat": None}
+
+
+def die(msg, code=2):
+    print(f"fhvm: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg):
+    # stdout, not stderr: through `wsl.exe` the two streams arrive interleaved or not at all in some callers
+    print(msg, flush=True)
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def docker(*args, check=True, capture=False, **kw):
+    if capture:
+        kw.setdefault("stdout", subprocess.PIPE)
+        kw.setdefault("stderr", subprocess.PIPE)
+        kw.setdefault("text", True)
+    return subprocess.run(["docker", *args], check=check, **kw)
+
+
+# ---------------------------------------------------------------- environment
+
+def backend():
+    """kvm: a QEMU/KVM VM per task (x86-64 Linux / WSL2 with /dev/kvm). container: the task's own container
+    (macOS, where Docker Desktop's VM is the boundary, or Linux without KVM). FHVM_BACKEND overrides the choice."""
+    b = os.environ.get("FHVM_BACKEND", "auto")
+    if b in ("kvm", "container"):
+        return b
+    if b != "auto":
+        die(f"FHVM_BACKEND must be kvm, container or auto, not {b!r}")
+    if platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64") and os.path.exists("/dev/kvm"):
+        return "kvm"
+    return "container"
+
+
+def kvm_gid():
+    try:
+        return os.stat("/dev/kvm").st_gid
+    except OSError:
+        die("/dev/kvm is missing: on WSL2 set nestedVirtualization=true under [wsl2] in .wslconfig; elsewhere "
+            "enable KVM, or use FHVM_BACKEND=container")
+
+
+def image_tag(kind=None):
+    """Tag of the container image: fhvm-hv (QEMU host, kvm backend) or fhvm-agent (container backend)."""
+    kind = kind or backend()
+    if kind == "kvm":
+        h = hashlib.sha256((HV_DIR / "Dockerfile").read_bytes())
+        h.update(f"{os.getuid()}:{os.getgid()}:{kvm_gid()}".encode())
+        return f"fhvm-hv:{h.hexdigest()[:10]}"
+    h = hashlib.sha256((HV_DIR / "Dockerfile.agent").read_bytes())
+    h.update(f"{os.getuid()}:{os.getgid()}".encode())
+    return f"fhvm-agent:{h.hexdigest()[:10]}"
+
+
+def image_exists(tag):
+    return docker("image", "inspect", tag, check=False, capture=True).returncode == 0
+
+
+def ensure_hv_image():
+    tag = image_tag("kvm")
+    if image_exists(tag):
+        return tag
+    info(f"building the hypervisor container image {tag} ...")
+    docker("build", "-q", "-t", tag, "--build-arg", f"UID={os.getuid()}", "--build-arg", f"GID={os.getgid()}",
+           "--build-arg", f"KVM_GID={kvm_gid()}", "-f", str(HV_DIR / "Dockerfile"), str(HV_DIR),
+           stdout=subprocess.DEVNULL)
+    return tag
+
+
+def ensure_key():
+    KEYS.mkdir(parents=True, exist_ok=True)
+    key = KEYS / "id_ed25519"
+    if not key.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fhvm", "-f", str(key)], check=True)
+    os.chmod(KEYS, 0o700)
+    os.chmod(key, 0o600)
+    return key
+
+
+def base_info():
+    """What `fhvm build` made for the current backend, or None if it has not run yet."""
+    if backend() == "kvm":
+        return read_json(IMAGES / "base.json") if (IMAGES / "base.qcow2").exists() else None
+    meta = read_json(IMAGES / "agent.json")
+    return meta if meta and meta.get("tag") == image_tag("container") and image_exists(meta["tag"]) else None
+
+
+def container_args(tag, *, name=None, detach=False, lan=False, mounts=(), env=(), cpus=None, mem_mb=None):
+    kind = "kvm" if tag.startswith("fhvm-hv:") else "container"
+    a = ["run", "--rm", "--cap-add", "NET_ADMIN", "--label", "fhvm=1", "-v", f"{HV_DIR}:/hv:ro",
+         "-e", f"FHVM_BACKEND={kind}"]
+    if kind == "kvm":
+        # the agent lives in the VM; the container keeps no way to regain privilege
+        a += ["--device", "/dev/kvm", "--security-opt", "no-new-privileges", "-v", f"{KEYS}:/keys:ro"]
+    else:
+        # the agent lives here and keeps sudo for package installs, so no no-new-privileges; the VM-level
+        # resource limits become container limits
+        if cpus:
+            a += ["--cpus", str(cpus)]
+        if mem_mb:
+            a += ["--memory", f"{mem_mb}m"]
+    if name:
+        a += ["--name", name, "--hostname", name]
+    if detach:
+        a.append("-d")
+    if lan:
+        a += ["-e", "FHVM_LAN=1"]
+    for m in mounts:
+        a += ["-v", m]
+    for e in env:
+        a += ["-e", e]
+    for var in PASSTHROUGH_ENV:      # tuning knobs read inside the container, if set on this side
+        if os.environ.get(var):
+            a += ["-e", f"{var}={os.environ[var]}"]
+    return a + [tag]
+
+
+def to_linux_path(p):
+    p = p.strip().strip('"')
+    if re.match(r"^[A-Za-z]:[\\/]", p) or p.startswith("\\\\"):
+        if not shutil.which("wslpath"):
+            die(f"{p!r} is a Windows path, but this is not WSL")
+        r = subprocess.run(["wslpath", "-u", p], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"cannot convert Windows path {p!r}: {r.stderr.strip()}")
+        return r.stdout.strip()
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def provider_key(provider, extra_names):
+    """{NAME: value} of the API keys to hand the sandbox, from the environment or Freehand's saved keys."""
+    names = [n for n in [KEY_FOR_PROVIDER.get(provider, None)] + list(extra_names) if n]
+    saved = (read_json(FREEHAND_HOME / "auth.json", {}) or {}).get("api_keys") or {}
+    out = {}
+    for n in names:
+        v = os.environ.get(n) or saved.get(n)
+        if not v:
+            die(f"no {n}: export it, or save it with `freehand login` on this machine")
+        out[n] = v
+    return out
+
+
+def default_provider():
+    return (read_json(FREEHAND_HOME / "config.json", {}) or {}).get("provider") or "anthropic"
+
+
+# ---------------------------------------------------------------- doctor / build
+
+def cmd_doctor(a):
+    ok = True
+
+    def row(label, good, detail=""):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"  [{'ok' if good else '!!'}] {label}{(': ' + detail) if detail else ''}")
+
+    kind = backend()
+    print(f"  backend: {kind}  ({platform.system()} {platform.machine()}"
+          f"{', FHVM_BACKEND=' + os.environ['FHVM_BACKEND'] if os.environ.get('FHVM_BACKEND') else ''})")
+    r = docker("info", "--format", "{{.ServerVersion}} {{.OperatingSystem}}", check=False, capture=True)
+    row("docker daemon", r.returncode == 0, r.stdout.strip() or r.stderr.strip()[:120])
+    if kind == "kvm":
+        row("/dev/kvm", os.path.exists("/dev/kvm"))
+        tag = image_tag("kvm")
+        row("hypervisor image", image_exists(tag), tag + " (built automatically on first use)")
+        b = base_info()
+        row("base VM image", bool(b), f"{b.get('freehand')} built {b.get('built')}" if b else "run `fhvm build`")
+    else:
+        b = base_info()
+        row("agent container image", bool(b), f"{b.get('freehand')} built {b.get('built')}" if b
+            else "run `fhvm build`")
+    prov = default_provider()
+    name = KEY_FOR_PROVIDER.get(prov)
+    saved = (read_json(FREEHAND_HOME / "auth.json", {}) or {}).get("api_keys") or {}
+    row(f"API key for provider {prov}", bool(name and (os.environ.get(name) or saved.get(name))),
+        f"{name} from {'environment' if os.environ.get(name or '') else 'freehand auth.json'}" if name else "")
+    runs = [r for r in list_runs() if r["phase"] not in TERMINAL]
+    print(f"  active runs: {len(runs)}")
+    return 0 if ok else 1
+
+
+def cmd_build(a):
+    IMAGES.mkdir(parents=True, exist_ok=True)
+    if base_info() and not a.rebuild:
+        info(f"already built: {base_info()}  (use --rebuild to replace it)")
+        return 0
+    if backend() == "container":
+        return build_agent_image(a)
+    tag = ensure_hv_image()
+    ensure_key()
+    live = [r for r in list_runs() if r["phase"] not in TERMINAL and r["spec"].get("backend", "kvm") == "kvm"]
+    if live and a.rebuild:
+        die(f"{len(live)} run(s) still use the current base image; stop them first: "
+            + ", ".join(r["id"] for r in live))
+    env = []
+    if a.freehand_spec:
+        env.append(f"FHVM_FREEHAND_SPEC={a.freehand_spec}")
+    if a.packages:
+        env.append(f"FHVM_EXTRA_PACKAGES={a.packages}")
+    if a.disk:
+        env.append(f"FHVM_DISK_SIZE={a.disk}")
+    args = container_args(tag, name=f"fhvm-build-{secrets.token_hex(2)}", mounts=[f"{IMAGES}:/images"], env=env)
+    return subprocess.run(["docker", *args, "build"]).returncode
+
+
+def build_agent_image(a):
+    """Container backend: the sandbox image itself (Ubuntu 24.04, build tools, uv, Freehand), like the VM base."""
+    tag = image_tag("container")
+    spec = a.freehand_spec or "git+https://github.com/microsoft/FreeHand"
+    info(f"building the agent container image {tag} (Ubuntu 24.04, build tools, uv, Freehand) ...")
+    t0 = time.time()
+    cmd = ["build", "-t", tag, "-f", str(HV_DIR / "Dockerfile.agent"), "--build-arg", f"UID={os.getuid()}",
+           "--build-arg", f"GID={os.getgid()}", "--build-arg", f"FREEHAND_SPEC={spec}",
+           "--build-arg", f"EXTRA_PACKAGES={a.packages or ''}"]
+    if a.rebuild:
+        cmd.append("--no-cache")
+    if docker(*cmd, str(HV_DIR), check=False).returncode != 0:
+        die("image build failed", 1)
+    v = docker("run", "--rm", "--entrypoint", "bash", "-u", "agent", tag, "-lc",
+               "~/.local/bin/freehand --version", check=False, capture=True)
+    meta = {"tag": tag, "built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "freehand": v.stdout.strip(),
+            "spec": spec, "extra_packages": a.packages or "", "seconds": round(time.time() - t0)}
+    (IMAGES / "agent.json").write_text(json.dumps(meta, indent=2))
+    info(f"agent image ready ({meta['freehand']}) in {meta['seconds']}s")
+    return 0
+
+
+# ---------------------------------------------------------------- runs
+
+def run_dir(rid):
+    d = RUNS / rid
+    if d.is_dir():
+        return d
+    matches = [p for p in RUNS.glob(f"{rid}*") if p.is_dir()] if RUNS.exists() else []
+    if len(matches) == 1:
+        return matches[0]
+    die(f"no run {rid!r}" if not matches else f"{rid!r} matches several runs")
+
+
+def container_alive(name):
+    r = docker("inspect", "-f", "{{.State.Running}}", name, check=False, capture=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def run_status(d):
+    st = read_json(d / "status.json", {}) or {}
+    spec = read_json(d / "spec.json", {}) or {}
+    phase = st.get("phase", "starting")
+    if phase not in TERMINAL and phase != "starting" and not container_alive(spec.get("container", "")):
+        # the container is gone without saying so (killed, Docker restarted, WSL shut down); re-read first in case
+        # it wrote its final phase just before exiting
+        st = read_json(d / "status.json", {}) or {}
+        phase = st.get("phase", "lost")
+        if phase not in TERMINAL:
+            phase = st["phase"] = "lost"
+            (d / "status.json").write_text(json.dumps(st, indent=2))
+    return {"id": d.name, "phase": phase, "status": st, "spec": spec}
+
+
+def list_runs():
+    if not RUNS.exists():
+        return []
+    return [run_status(d) for d in sorted(RUNS.iterdir()) if (d / "spec.json").exists()]
+
+
+def parse_share(s, mode, used):
+    host, guest = s, None
+    head, sep, tail = s.rpartition(":")
+    if sep and tail.startswith("/") and len(head) > 1:     # C:/x alone is a Windows path, not HOST:GUEST
+        host, guest = head, tail
+    host = to_linux_path(host)
+    if not os.path.isdir(host):
+        die(f"not a folder: {host}")
+    danger = {"/", str(Path.home()), str(Path.home() / ".ssh"), str(FREEHAND_HOME), str(STATE), "/etc", "/root",
+              "/private", "/private/etc", "/var", "/usr", "/System", "/Library", "/Applications"}
+    win_home = os.environ.get("FHVM_WIN_HOME")
+    if win_home:
+        danger.add(win_home)
+    real = os.path.realpath(host)
+    # drive roots and profile roots on WSL (/mnt/c, /mnt/c/Users/<name>), home roots on Linux and macOS
+    roots = r"/mnt/[a-z](/Users(/[^/]+)?)?|/home(/[^/]+)?|/Users(/[^/]+)?|/Volumes(/[^/]+)?"
+    if real in danger or host in danger or re.fullmatch(roots, real) or re.fullmatch(roots, host):
+        die(f"refusing to share {host}: too broad or holds credentials; share a project folder instead")
+    if not guest:
+        base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(host.rstrip("/"))) or "share"
+        guest, n = f"/work/{base}", 2
+        while guest in used:
+            guest, n = f"/work/{base}-{n}", n + 1
+    if guest in used or guest in ("/out", "/", "/work") or not guest.startswith("/"):
+        die(f"bad or duplicate guest path {guest}")
+    used.add(guest)
+    return {"host": host, "guest": guest, "mode": mode}
+
+
+def read_task(a):
+    if a.task_file:
+        f = Path(to_linux_path(a.task_file))
+        if not f.is_file():
+            die(f"no task file {f} (from Windows, call fhvm with `wsl.exe --exec`, or use forward slashes, "
+                "so backslashes survive)")
+        return f.read_text(encoding="utf-8")
+    if a.task == ["-"]:
+        return sys.stdin.read()
+    if a.task:
+        return " ".join(a.task)
+    die("no task: give it as text, -t FILE, or - for stdin")
+
+
+def cmd_run(a):
+    if not base_info():
+        die("nothing built yet for the " + backend() + " backend: run `fhvm build` first (one time, a few minutes)")
+    task = read_task(a).strip()
+    if not task:
+        die("the task is empty")
+    kind = backend()
+    if kind == "kvm":
+        tag = ensure_hv_image()
+        ensure_key()
+    else:
+        tag = base_info()["tag"]
+    used = set()
+    shares = [parse_share(s, "ro", used) for s in a.ro] + [parse_share(s, "rw", used) for s in a.rw]
+    provider = a.provider or default_provider()
+    keys = provider_key(provider, a.key_env)
+
+    rid = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+    d = RUNS / rid
+    (d / "turns" / "1").mkdir(parents=True)
+    out = Path(to_linux_path(a.out)) if a.out else d / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    workdir = a.workdir or (next((s["guest"] for s in shares if s["mode"] == "rw"), None) if a.in_share else None) \
+        or "/work"
+    spec = {"id": rid, "container": f"fhvm-{rid}", "task_head": task.splitlines()[0][:120], "shares": shares,
+            "out": str(out), "workdir": workdir, "provider": provider, "model": a.model, "effort": a.effort,
+            "cpus": a.cpus, "mem_mb": a.mem, "timeout": a.timeout, "keep": a.keep, "lan": a.lan,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "base": base_info(), "backend": kind}
+    (d / "spec.json").write_text(json.dumps(spec, indent=2))
+    (d / "turns" / "1" / "task.md").write_text(task + "\n", encoding="utf-8")
+    sec = d / "secrets.env"
+    sec.touch(mode=0o600)
+    sec.write_text("".join(f"{k}={json.dumps(v)}\n" for k, v in keys.items()))
+    os.chmod(sec, 0o600)
+    (d / "status.json").write_text(json.dumps({"phase": "starting"}))
+
+    mounts = [f"{d}:/vm", f"{out}:/out"]
+    if kind == "kvm":      # shares reach the VM over 9p from /shares/<i>
+        mounts.append(f"{IMAGES}:/images:ro")
+        mounts += [f"{s['host']}:/shares/{i}" + (":ro" if s["mode"] == "ro" else "") for i, s in enumerate(shares)]
+    else:                  # the container is the sandbox: shares go straight to their guest paths
+        mounts += [f"{s['host']}:{s['guest']}" + (":ro" if s["mode"] == "ro" else "") for s in shares]
+    args = container_args(tag, name=spec["container"], detach=True, lan=a.lan, mounts=mounts, cpus=a.cpus,
+                          mem_mb=a.mem)
+    r = docker(*args, "run", check=False, capture=True)
+    if r.returncode != 0:
+        sec.unlink(missing_ok=True)
+        (d / "status.json").write_text(json.dumps({"phase": "failed", "error": r.stderr.strip()}))
+        die(f"could not start the container: {r.stderr.strip()}", 1)
+    print(f"run {rid} started (container {spec['container']}, output {out})", flush=True)
+    for s in shares:
+        info(f"  {s['mode']}  {s['host']}  ->  {s['guest']}")
+    if a.detach:
+        print(rid)
+        return 0
+    return wait_for(d, 1, a.wait_timeout, quiet=a.quiet)
+
+
+# ---------------------------------------------------------------- progress
+
+def describe(ev):
+    t = ev.get("type")
+    if t == "tool_start":
+        args = ev.get("args") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {"command": args}
+        desc = args.get("description") or ""
+        cmd = (args.get("command") or args.get("cmd") or "").strip().splitlines()
+        first = cmd[0][:100] if cmd else ""
+        return f"  > {desc}" + (f"   [{first}]" if first and not desc else "")
+    if t == "retry":
+        return f"  ~ retrying model call ({ev.get('reason')})"
+    if t in ("compaction", "context_edit"):
+        return f"  ~ {t}"
+    return None
+
+
+class Tail:
+    def __init__(self, path):
+        self.path, self.pos, self.buf, self.text = path, 0, b"", []
+
+    def lines(self):
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                chunk = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return []
+        self.buf += chunk
+        *full, self.buf = self.buf.split(b"\n")
+        out = []
+        for raw in full:
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if ev.get("type") == "text":
+                self.text.append(ev.get("delta") or "")
+                continue
+            if self.text and ev.get("type") in ("tool_start", "model_call", "result"):
+                said = "".join(self.text).strip()
+                self.text = []
+                if said and ev.get("type") != "result":
+                    out.append("  " + said.replace("\n", "\n  ")[:600])
+            line = describe(ev)
+            if line:
+                out.append(line)
+        return out
+
+
+def latest_turn(d):
+    turns = [int(p.name) for p in (d / "turns").iterdir() if p.name.isdigit()] if (d / "turns").is_dir() else []
+    return max(turns, default=1)
+
+
+def wait_for(d, turn, timeout, quiet=False):
+    tail = Tail(d / "turns" / str(turn) / "events.jsonl")
+    t0, last_phase = time.time(), None
+    while True:
+        rs = run_status(d)
+        phase, st = rs["phase"], rs["status"]
+        if phase != last_phase:
+            extra = f" (booted in {st['boot_seconds']}s)" if phase == "preparing" and st.get("boot_seconds") else ""
+            info(f"[{time.strftime('%H:%M:%S')}] {phase}{extra}")
+            last_phase = phase
+        if not quiet:
+            for line in tail.lines():
+                info(line)
+        lt = st.get("last_turn") or {}
+        finished = phase in TERMINAL or (phase in ("idle", "stopping") and lt.get("turn") == turn)
+        if finished:
+            if not quiet:
+                for line in tail.lines():
+                    info(line)
+            print_result(d, turn)
+            return 0 if (lt.get("status") == "done" and phase not in ("failed", "lost", "timeout")) else 1
+        if timeout and time.time() - t0 > timeout:
+            info(f"still {phase} after {timeout}s; `fhvm wait {d.name}` to keep waiting")
+            return 3
+        time.sleep(2)
+
+
+def cost_of(usage):
+    if not isinstance(usage, dict):
+        return None
+    for k in ("cost_usd", "cost", "total_cost_usd"):
+        if isinstance(usage.get(k), (int, float)):
+            return usage[k]
+    return None
+
+
+def out_files(out):
+    files = []
+    for p in sorted(Path(out).rglob("*")):
+        if p.is_file():
+            files.append((str(p.relative_to(out)), p.stat().st_size))
+    return files
+
+
+def result_data(d, turn=None):
+    turn = turn or latest_turn(d)
+    td = d / "turns" / str(turn)
+    spec = read_json(d / "spec.json", {})
+    st = read_json(d / "status.json", {})
+    tinfo = read_json(td / "turn.json", {}) or {}
+    res = read_json(td / "result.json", {}) or {}
+    summary = (td / "summary.md").read_text(errors="replace").strip() if (td / "summary.md").exists() else ""
+    return {"id": d.name, "turn": turn, "phase": st.get("phase"), "status": tinfo.get("status"),
+            "result_status": res.get("status"), "summary": summary, "error": st.get("error"),
+            "seconds": tinfo.get("seconds"), "model": tinfo.get("model") or res.get("model"),
+            "usage": res.get("usage"), "cost_usd": cost_of(res.get("usage")), "out": spec.get("out"),
+            "out_files": out_files(spec["out"]) if spec.get("out") and Path(spec["out"]).exists() else [],
+            "run_dir": str(d), "transcript_dir": str(d / "session"), "events": str(td / "events.jsonl")}
+
+
+def print_result(d, turn=None, as_json=False):
+    r = result_data(d, turn)
+    if as_json:
+        print(json.dumps(r, indent=2))
+        return
+    cost = f"  cost ${r['cost_usd']:.2f}" if isinstance(r["cost_usd"], (int, float)) else ""
+    print(f"\n=== run {r['id']} turn {r['turn']}: {r['status'] or r['phase']}"
+          f"{'  (' + str(r['seconds']) + 's)' if r['seconds'] else ''}{cost}  model {r['model'] or '?'}")
+    if r["error"]:
+        print(f"error: {r['error']}")
+    print(r["summary"] or "(no summary)")
+    print(f"\noutput folder: {r['out']}")
+    for name, size in r["out_files"][:50]:
+        print(f"  {name}  ({size} bytes)")
+    if len(r["out_files"]) > 50:
+        print(f"  ... {len(r['out_files']) - 50} more")
+    print(f"run dir: {r['run_dir']}  (events.jsonl, activity.log, session/ transcript, serial.log)")
+
+
+# ---------------------------------------------------------------- other commands
+
+def cmd_wait(a):
+    d = run_dir(a.id)
+    return wait_for(d, latest_turn(d), a.timeout, quiet=a.quiet)
+
+
+def cmd_status(a):
+    if a.id:
+        rs = run_status(run_dir(a.id))
+        print(json.dumps({"id": rs["id"], "phase": rs["phase"], **{k: v for k, v in rs["status"].items()
+                                                                   if k != "phase"}}, indent=2))
+        return 0
+    return cmd_list(a)
+
+
+def cmd_list(a):
+    runs = list_runs()
+    if not runs:
+        print("no runs")
+    for r in runs:
+        print(f"{r['id']}  {r['phase']:<9} {'keep ' if r['spec'].get('keep') else '     '}"
+              f"{r['spec'].get('task_head', '')[:70]}")
+    return 0
+
+
+def cmd_logs(a):
+    d = run_dir(a.id)
+    turn = a.turn or latest_turn(d)
+    tail = Tail(d / "turns" / str(turn) / "events.jsonl")
+    while True:
+        for line in tail.lines():
+            print(line, flush=True)
+        if not a.follow:
+            if tail.text:
+                print("  " + "".join(tail.text).strip()[:2000])
+            return 0
+        rs = run_status(d)
+        lt = rs["status"].get("last_turn") or {}
+        if rs["phase"] in TERMINAL or (rs["phase"] == "idle" and lt.get("turn") == turn):
+            return 0
+        time.sleep(2)
+
+
+def cmd_result(a):
+    print_result(run_dir(a.id), a.turn, as_json=a.json)
+    return 0
+
+
+def cmd_send(a):
+    d = run_dir(a.id)
+    rs = run_status(d)
+    if rs["phase"] != "idle":
+        die(f"run {d.name} is {rs['phase']}; follow-ups need a VM started with --keep that is idle")
+    task = read_task(a).strip()
+    turn = latest_turn(d) + 1
+    (d / "turns" / str(turn)).mkdir(parents=True)
+    (d / "turns" / str(turn) / "task.md").write_text(task + "\n", encoding="utf-8")
+    opts = {k: v for k, v in (("model", a.model), ("effort", a.effort)) if v}
+    (d / "turns" / str(turn) / "opts.json").write_text(json.dumps(opts))
+    # picked up by the run's own main process (not `docker exec`, whose processes would keep NET_ADMIN)
+    (d / "turns" / str(turn) / "request").write_text("")
+    print(f"turn {turn} sent to {d.name}", flush=True)
+    if a.detach:
+        return 0
+    # the status still shows the previous turn until vmctl picks this one up
+    for _ in range(30):
+        if (read_json(d / "status.json", {}) or {}).get("turn") == turn:
+            break
+        time.sleep(1)
+    return wait_for(d, turn, a.wait_timeout, quiet=a.quiet)
+
+
+def cmd_shell(a):
+    d = run_dir(a.id)
+    rs = run_status(d)
+    if rs["phase"] in TERMINAL:
+        die(f"run {d.name} is {rs['phase']}")
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if not tty and not a.command:
+        die("no terminal here: give a command to run, e.g. `fhvm shell ID ls /out`")
+    name = rs["spec"]["container"]
+    if rs["spec"].get("backend") == "container":
+        # exec'd processes start with the container's full capability set; drop the network ones before the
+        # shell exists, as entry.sh did for the agent, so sudo in this shell cannot touch the firewall either
+        inner = ["bash", "-l"] + (["-c", " ".join(a.command)] if a.command else [])
+        drop = ('exec setpriv --reuid=agent --regid="$(id -g agent)" --init-groups --bounding-set=-net_admin,-net_raw '
+                'env HOME=/home/agent USER=agent PATH=/home/agent/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"')
+        os.execvp("docker", ["docker", "exec", *(["-it"] if tty else []), "-u", "root", "-w", rs["spec"]["workdir"],
+                             name, "sh", "-c", drop, "sh", *inner])
+    ssh = ["ssh", "-t" if tty else "-T", "-i", "/keys/id_ed25519", "-p", "2222", "-o", "StrictHostKeyChecking=no",
+           "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "agent@127.0.0.1"]
+    os.execvp("docker", ["docker", "exec", *(["-it"] if tty else []), "-u", "fh", name,
+                         *ssh, *a.command])
+
+
+def cmd_stop(a):
+    d = run_dir(a.id)
+    spec = read_json(d / "spec.json", {}) or {}
+    name = spec.get("container")
+    if not container_alive(name):
+        print(f"{d.name} is not running")
+        return 0
+    (d / "stop.request").write_text("")      # the run's main process powers off / exits; see vmctl.serve
+    for _ in range(45):
+        if not container_alive(name):
+            break
+        time.sleep(2)
+    else:
+        docker("rm", "-f", name, check=False, capture=True)
+    st = read_json(d / "status.json", {}) or {}
+    if st.get("phase") not in TERMINAL:
+        st["phase"] = "stopped"
+        (d / "status.json").write_text(json.dumps(st, indent=2))
+    print(f"{d.name} stopped")
+    return 0
+
+
+def cmd_rm(a):
+    targets = [run_dir(a.id)] if a.id else [RUNS / r["id"] for r in list_runs() if r["phase"] in TERMINAL]
+    if not a.id and not a.finished:
+        die("give a run ID or --finished")
+    for d in targets:
+        if run_status(d)["phase"] not in TERMINAL:
+            info(f"skipping {d.name}: still running (fhvm stop it first)")
+            continue
+        shutil.rmtree(d)
+        print(f"removed {d.name}")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(prog="fhvm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="check the setup").set_defaults(fn=cmd_doctor)
+
+    b = sub.add_parser("build", help="build the base VM image")
+    b.add_argument("--rebuild", action="store_true", help="replace an existing base image")
+    b.add_argument("--freehand-spec", help="what `uv tool install` installs (default git+https://github.com/microsoft/FreeHand)")
+    b.add_argument("--packages", help="extra apt packages for the base image, e.g. 'nodejs npm golang'")
+    b.add_argument("--disk", help="virtual disk size (default 40G)")
+    b.set_defaults(fn=cmd_build)
+
+    r = sub.add_parser("run", help="run a task in a fresh VM", formatter_class=argparse.RawDescriptionHelpFormatter,
+                       description="Run TASK with Freehand in a fresh VM. Paths may be WSL or Windows paths.")
+    r.add_argument("task", nargs="*", help="the task text, or - to read it from stdin")
+    r.add_argument("-t", "--task-file", help="read the task from this file")
+    r.add_argument("--ro", action="append", default=[], metavar="HOST[:GUEST]",
+                   help="share a folder read-only (default guest path /work/<name>); repeatable")
+    r.add_argument("--rw", action="append", default=[], metavar="HOST[:GUEST]",
+                   help="share a folder read-write: the agent edits your real files; repeatable")
+    r.add_argument("--out", help="host folder that receives /out (default <run dir>/out)")
+    r.add_argument("--workdir", help="guest working directory (default /work)")
+    r.add_argument("--in-share", action="store_true", help="start in the first --rw folder instead of /work")
+    r.add_argument("--provider", help="Freehand provider (default: from ~/.freehand/config.json, else anthropic)")
+    r.add_argument("--model", help="model, e.g. claude-opus-5-5")
+    r.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh", "max"])
+    r.add_argument("--key-env", action="append", default=[], metavar="NAME",
+                   help="also pass this API key variable into the VM (from env or freehand auth.json)")
+    r.add_argument("--cpus", type=int, default=4)
+    r.add_argument("--mem", type=int, default=6144, help="VM memory in MB (default 6144)")
+    r.add_argument("--timeout", type=int, default=3600, help="seconds before the agent is stopped (default 3600)")
+    r.add_argument("--keep", action="store_true", help="keep the VM after the task for `send`/`shell`")
+    r.add_argument("--lan", action="store_true", help="let the VM reach private/LAN addresses (blocked by default)")
+    r.add_argument("--detach", "-d", action="store_true", help="print the run ID and return at once")
+    r.add_argument("--wait-timeout", type=int, default=0, help="stop waiting (not the run) after S seconds")
+    r.add_argument("--quiet", "-q", action="store_true", help="do not stream progress while waiting")
+    r.set_defaults(fn=cmd_run)
+
+    w = sub.add_parser("wait", help="wait for a run")
+    w.add_argument("id")
+    w.add_argument("--timeout", type=int, default=0, help="give up waiting after S seconds (exit 3)")
+    w.add_argument("--quiet", "-q", action="store_true")
+    w.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("status", help="status of a run, or of all")
+    s.add_argument("id", nargs="?")
+    s.set_defaults(fn=cmd_status)
+    sub.add_parser("list", help="all runs").set_defaults(fn=cmd_list)
+
+    lg = sub.add_parser("logs", help="progress of a run")
+    lg.add_argument("id")
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.add_argument("--turn", type=int)
+    lg.set_defaults(fn=cmd_logs)
+
+    rs = sub.add_parser("result", help="result of a run")
+    rs.add_argument("id")
+    rs.add_argument("--turn", type=int)
+    rs.add_argument("--json", action="store_true")
+    rs.set_defaults(fn=cmd_result)
+
+    se = sub.add_parser("send", help="follow-up message to a kept VM")
+    se.add_argument("id")
+    se.add_argument("task", nargs="*")
+    se.add_argument("-t", "--task-file")
+    se.add_argument("--model", help="model for this turn")
+    se.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh", "max"])
+    se.add_argument("--detach", "-d", action="store_true")
+    se.add_argument("--wait-timeout", type=int, default=0)
+    se.add_argument("--quiet", "-q", action="store_true")
+    se.set_defaults(fn=cmd_send)
+
+    sh = sub.add_parser("shell", help="SSH into a kept VM")
+    sh.add_argument("id")
+    sh.add_argument("command", nargs="*")
+    sh.set_defaults(fn=cmd_shell)
+
+    st = sub.add_parser("stop", help="power off a VM")
+    st.add_argument("id")
+    st.set_defaults(fn=cmd_stop)
+
+    rm = sub.add_parser("rm", help="delete finished runs")
+    rm.add_argument("id", nargs="?")
+    rm.add_argument("--finished", action="store_true")
+    rm.set_defaults(fn=cmd_rm)
+
+    # argparse stops filling `task` (nargs=*) at the first option, so `send ID --effort low "text"` leaves the text
+    # over: take leftover words back as the task
+    a, extra = p.parse_known_args()
+    if extra:
+        if a.cmd not in ("run", "send") or any(x.startswith("-") and x != "-" for x in extra):
+            p.error(f"unrecognized arguments: {' '.join(extra)}")
+        a.task = list(a.task or []) + extra
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

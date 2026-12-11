@@ -1,0 +1,83 @@
+# Platforms
+
+fhvm picks its backend on startup:
+
+- `kvm` on x86-64 Linux when `/dev/kvm` exists (this includes WSL2);
+- `container` everywhere else: macOS, arm64 Linux, Linux without KVM.
+
+`FHVM_BACKEND=kvm` or `FHVM_BACKEND=container` overrides the choice. `fhvm doctor` prints which backend it will
+use. Each backend has its own image (`fhvm build` builds the one for the current backend), and both can be built
+side by side.
+
+## Windows (WSL2)
+
+fhvm runs inside the WSL distribution. It needs Docker Engine there (or Docker Desktop with WSL integration). The
+`kvm` backend needs `/dev/kvm`, which WSL2 provides when nested virtualization is on: the default on Windows 11, or
+`nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, followed by `wsl --shutdown`.
+
+Calling from Windows:
+
+```powershell
+wsl.exe -d Ubuntu --exec /mnt/c/path/to/freehand-helper/fhvm <command> ...
+```
+
+Or link it onto the WSL `PATH` once (in WSL: `ln -s /mnt/c/path/to/freehand-helper/fhvm ~/.local/bin/fhvm`) and
+call it without the path. This is what the Claude Code skill does:
+
+```powershell
+wsl.exe --exec bash -lc 'fhvm "$@"' fhvm <command> ...
+```
+
+- Use `--exec`. `wsl.exe -- ...` hands the arguments to a Linux shell, which eats the backslashes in `C:\...`
+  paths.
+- From Git Bash, also set `MSYS_NO_PATHCONV=1`, or Git Bash rewrites `/mnt/c/...`.
+- Windows paths (`C:\...`, `C:/...`, `\\server\share`) are converted with `wslpath`.
+- State lives in the distribution (`~/.fhvm`). From Explorer it is `\\wsl$\Ubuntu\home\<you>\.fhvm`.
+- The API key is read from the WSL side: its environment, or `~/.freehand/auth.json` written by `freehand login`
+  in WSL.
+
+Tested here: Windows 11, WSL2 kernel 5.15, Ubuntu 24.04, Docker 29. A VM boots in 10-15 s, and the base image
+builds in about 3 minutes including the download.
+
+## Linux
+
+The same as WSL2 without the Windows layer. You need Docker Engine (rootful; your user in the `docker` group) and,
+for the `kvm` backend, an x86-64 machine with `/dev/kvm`. You don't need to be in the `kvm` group yourself: the
+container gets the device and runs QEMU in the device's group.
+
+Docker Desktop for Linux runs containers inside its own VM without `/dev/kvm`. On it, use
+`FHVM_BACKEND=container`.
+
+Without KVM (some cloud VMs, arm64 boards), fhvm uses the `container` backend. The agent then runs as root-capable
+(sudo) in a container that shares your kernel. That is the usual container boundary, weaker than a VM, and worth
+knowing for really hostile code.
+
+## macOS
+
+macOS has no KVM, and Docker Desktop does not pass a virtualization device to containers, so fhvm uses the
+`container` backend. Every container on a Mac runs inside the Linux VM of Docker Desktop (or OrbStack or Colima),
+so the agent is two boundaries away from macOS: the container, then the VM. Unlike the `kvm` backend, that VM is
+shared by all your containers rather than fresh per task. The container itself is fresh per task.
+
+Setup:
+
+```bash
+brew install --cask docker          # or OrbStack / Colima; start it once
+git clone https://github.com/dieron/freehand-helper.git ~/src/freehand-helper
+ln -s ~/src/freehand-helper/fhvm ~/.local/bin/fhvm
+export ANTHROPIC_API_KEY=...        # or: freehand login anthropic
+fhvm doctor
+fhvm build                          # builds the arm64 (or x86-64) agent image
+```
+
+Notes:
+
+- macOS ships Python 3.9 with the command line tools, which is enough.
+- Shared folders and `--out` must be inside Docker's file-sharing paths (Docker Desktop: Settings → Resources →
+  File sharing; default `/Users`, `/Volumes`, `/private`, `/tmp`, `/var/folders`). A folder outside them is
+  mounted empty.
+- File ownership: Docker Desktop maps files the agent writes to your user, whatever uid it used inside.
+- `--mem` cannot exceed the memory you gave Docker Desktop's VM.
+- The image is built for the Mac's own architecture (arm64 on Apple Silicon). Freehand is pure Python, and most
+  apt packages exist for arm64.
+- Not yet tested on a real Mac. The container backend itself was tested end to end on Linux (WSL2).

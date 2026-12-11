@@ -1,0 +1,33 @@
+# The "container" backend (macOS, or Linux without /dev/kvm): Freehand runs directly in this throwaway container.
+# On macOS every container already runs inside Docker Desktop's Linux VM, which is the boundary to the Mac.
+FROM ubuntu:24.04
+
+ARG UID=1000
+ARG GID=1000
+ARG EXTRA_PACKAGES=""
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git curl ca-certificates build-essential python3 python3-venv python3-pip jq unzip zip ripgrep tree file \
+      less nano rsync sudo iptables procps util-linux $EXTRA_PACKAGES \
+ && rm -rf /var/lib/apt/lists/*
+
+# The agent runs as the host user's uid/gid, so files it writes into shared folders belong to them. Ubuntu's own
+# `ubuntu` user (uid 1000) is removed to make room.
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+ && (getent group "$GID" >/dev/null || groupadd -g "$GID" agent) \
+ && useradd -m -u "$UID" -g "$GID" -s /bin/bash agent \
+ && echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent && chmod 440 /etc/sudoers.d/agent \
+ && mkdir -p /work /out && chown agent /work
+
+USER agent
+ARG FREEHAND_SPEC=git+https://github.com/microsoft/FreeHand
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
+ && ~/.local/bin/uv tool install --python 3.12 "$FREEHAND_SPEC" \
+ && ~/.local/bin/freehand --version
+USER root
+WORKDIR /work
+
+# entry.sh and vmctl.py are mounted from the checkout at /hv on every run.
+ENTRYPOINT ["/hv/entry.sh"]
