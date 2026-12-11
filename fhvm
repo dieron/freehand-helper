@@ -562,7 +562,8 @@ def result_data(d, turn=None):
             "usage": res.get("usage"), "cost_usd": None if copilot else cost_of(res.get("usage")),
             "billed_by": "github-copilot" if copilot else "provider", "out": spec.get("out"),
             "out_files": out_files(spec["out"]) if spec.get("out") and Path(spec["out"]).exists() else [],
-            "run_dir": str(d), "transcript_dir": str(d / "session"), "events": str(td / "events.jsonl")}
+            "run_dir": str(d), "transcript_dir": str(d / "session"), "session_error": tinfo.get("session_error"),
+            "events": str(td / "events.jsonl")}
 
 
 def print_result(d, turn=None, as_json=False):
@@ -588,6 +589,8 @@ def print_result(d, turn=None, as_json=False):
     if len(r["out_files"]) > 50:
         print(f"  ... {len(r['out_files']) - 50} more")
     print(f"run dir: {r['run_dir']}  (events.jsonl, activity.log, session/ transcript, serial.log)")
+    if r["session_error"]:
+        print(f"session transcript not copied: {r['session_error']}")
 
 
 # ---------------------------------------------------------------- other commands

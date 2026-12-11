@@ -163,7 +163,7 @@ the container disappeared without recording an end, for example after Docker or 
 | `turns/<n>/task.md` | What you asked, without fhvm's header. |
 | `turns/<n>/events.jsonl` | Freehand's `--json` event stream: tool calls, text, and the final `result` with usage. |
 | `turns/<n>/activity.log` | Freehand's stderr. |
-| `turns/<n>/summary.md`, `result.json`, `turn.json` | The final summary, the result event, and status/time/cost. |
+| `turns/<n>/summary.md`, `result.json`, `turn.json` | The final summary, the result event, and status/time/cost (plus `session_error` if `session/` could not be copied). |
 | `session/` | Freehand's own session directory from the VM (`transcript.json`, `config.json`). |
 | `serial.log`, `qemu.log` | `kvm` only: VM console and QEMU output, for boot problems. |
 | `out/` | `/out`, unless `--out` pointed elsewhere. |

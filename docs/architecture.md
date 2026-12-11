@@ -114,7 +114,9 @@ On macOS this container runs inside Docker Desktop's Linux VM. On Linux it share
    with `pkill -INT`, then `-KILL`.
 5. Collects: takes the last `result` event and writes `result.json` and `summary.md` (or, with no result, the
    streamed text). Tars `~/.freehand/sessions` out of the guest and extracts it with `tarfile`'s `data` filter,
-   since guest content is untrusted. Writes `turn.json`.
+   since guest content is untrusted. The hypervisor image's Python (bookworm, 3.11.2) predates that filter, so there
+   vmctl extracts by hand: regular files and directories only, relative paths inside `session/`, nothing else. If
+   the copy fails, the reason goes to `activity.log` and to `session_error` in `turn.json`. Writes `turn.json`.
 6. Without `--keep`: `systemctl poweroff`, waits for QEMU, deletes the disk overlay, sets the final phase, and the
    container exits (`--rm`). With `--keep`: phase `idle`, and the process waits on QEMU.
 

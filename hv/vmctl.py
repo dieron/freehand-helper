@@ -15,6 +15,7 @@ Layout inside the container:
     /shares/<i>  folders shared into the VM (kvm; the container backend mounts them at their guest paths)
     /out     the run's output folder
 """
+import io
 import json
 import os
 import shlex
@@ -320,21 +321,73 @@ def summarize(turn_dir):
     return result
 
 
-def collect_session():
-    """Copy the guest's Freehand session (transcript, config) to /vm/session for inspection."""
+def safe_extract(tf, dest):
+    """Extract an untrusted tar into dest. Returns a list of skipped members (empty when all went in).
+
+    Python 3.11.4+ has tarfile's "data" filter, which refuses absolute paths, "..", links that leave dest and device
+    files. The kvm hypervisor image (Debian bookworm) ships 3.11.2, which lacks it, so there we check by hand and are
+    stricter: only regular files and directories, with a relative path that stays inside dest, extracted one by one
+    without the archive's owners, modes or times."""
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest, filter="data")
+        return []
+    root = os.path.realpath(dest)
+    skipped = []
+    for m in tf.getmembers():
+        name = m.name
+        parts = name.replace("\\", "/").split("/")
+        target = os.path.realpath(os.path.join(root, name))
+        if (not name or name.startswith(("/", "\\")) or os.path.isabs(name) or ".." in parts
+                or not (m.isreg() or m.isdir())
+                or not (target == root or target.startswith(root + os.sep))):
+            skipped.append(name)
+            continue
+        if m.isdir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        src = tf.extractfile(m)
+        try:      # O_EXCL|O_NOFOLLOW: never write through anything already at that path
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        except OSError:
+            skipped.append(name)
+            continue
+        with os.fdopen(fd, "wb") as f:
+            shutil.copyfileobj(src, f)
+    return skipped
+
+
+def collect_session(turn_dir=None):
+    """Copy the guest's Freehand session (transcript, config) to /vm/session for inspection.
+
+    Best effort: a failure does not fail the turn. It is returned, appended to the turn's activity.log and recorded
+    in turn.json as session_error, so it does not vanish into the container's stderr."""
     dest = f"{VM}/session"
+    err = None
     try:
         p = subprocess.run(ssh_argv("tar -C ~/.freehand -cf - sessions 2>/dev/null"), capture_output=True,
                            timeout=180)
         if p.returncode != 0 or not p.stdout:
-            return
-        shutil.rmtree(dest, ignore_errors=True)
-        os.makedirs(dest)
-        import io
-        with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
-            tf.extractall(dest, filter="data")     # guest content is untrusted: no links out, no absolute paths
+            err = f"no session found (tar exited {p.returncode})"
+        else:
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(dest)
+            with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
+                skipped = safe_extract(tf, dest)     # guest content is untrusted
+            if skipped:
+                err = f"skipped {len(skipped)} unsafe entries: {', '.join(map(repr, skipped[:5]))}"
     except Exception as e:      # noqa: BLE001 - collecting the transcript is best effort
-        log("could not copy the session:", e)
+        err = f"{type(e).__name__}: {e}"
+    if err:
+        msg = f"could not copy the session: {err}"
+        log(msg)
+        if turn_dir:
+            try:
+                with open(f"{turn_dir}/activity.log", "a") as f:
+                    f.write(f"[fhvm] {msg}\n")
+            except OSError:
+                pass
+    return err
 
 
 def run_turn(spec, n):
@@ -367,9 +420,11 @@ def run_turn(spec, n):
     if status == "done" and rc != 0:
         status = "failed"
     result_status = result.get("status")
-    collect_session()
+    session_error = collect_session(turn_dir)
     info = {"turn": n, "status": status, "exit_code": rc, "result_status": result_status,
             "seconds": round(time.time() - t0), "usage": result.get("usage"), "model": result.get("model")}
+    if session_error:
+        info["session_error"] = session_error
     write_json(f"{turn_dir}/turn.json", info)
     return info
 
